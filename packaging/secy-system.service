@@ -14,7 +14,7 @@ RuntimeDirectory=secy
 RuntimeDirectoryMode=0750
 
 # Set --broker-user to your login username so SO_PEERCRED and Polkit/PAM match your account.
-ExecStart=/usr/bin/secy serve --broker --broker-socket /run/secy/secy.sock --broker-user USER --vault /var/lib/secy/vault.pkv --password-vault /var/lib/secy/vault.pkv.passwords -unlock tpm -uv polkit -uv-strict -consent pam
+ExecStart=/usr/bin/secy serve --broker --broker-socket /run/secy/secy.sock --broker-user USER --vault /var/lib/secy/vault.pkv.passkey --password-vault /var/lib/secy/vault.pkv.password -unlock tpm -uv polkit -uv-strict -consent pam
 
 Restart=on-failure
 RestartSec=5

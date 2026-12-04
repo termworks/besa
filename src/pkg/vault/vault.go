@@ -136,14 +136,16 @@ type vaultContents struct {
 
 // PasswordRecord holds one password entry inside the password vault.
 type PasswordRecord struct {
-	Name         string    `json:"name"`
-	Username     string    `json:"username,omitempty"`
-	URL          string    `json:"url,omitempty"`
-	Password     []byte    `json:"password,omitempty"`
-	Level        uint8     `json:"level,omitempty"`
-	LockedSecret []byte    `json:"locked_secret,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	Name         string            `json:"name"`
+	Username     string            `json:"username,omitempty"`
+	URL          string            `json:"url,omitempty"`
+	Attributes   map[string]string `json:"attributes,omitempty"`
+	ContentType  string            `json:"content_type,omitempty"`
+	Password     []byte            `json:"password,omitempty"`
+	Level        uint8             `json:"level,omitempty"`
+	LockedSecret []byte            `json:"locked_secret,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
 }
 
 type passwordVaultContents struct {
@@ -177,9 +179,9 @@ func DefaultPathFor(kind Kind) string {
 		dir = filepath.Join(home, ".local", "share")
 	}
 	if kind == KindPassword {
-		return filepath.Join(dir, "secy", "vault.pkv.passwords")
+		return filepath.Join(dir, "secy", "vault.pkv.password")
 	}
-	return filepath.Join(dir, "secy", "vault.pkv")
+	return filepath.Join(dir, "secy", "vault.pkv.passkey")
 }
 
 // TPMBlobPath returns the companion TPM blob path for vaultPath.
@@ -911,11 +913,25 @@ func equalPasswordSlices(a, b []PasswordRecord) bool {
 		if a[i].Name != b[i].Name ||
 			a[i].Username != b[i].Username ||
 			a[i].URL != b[i].URL ||
+			a[i].ContentType != b[i].ContentType ||
+			!equalStringMaps(a[i].Attributes, b[i].Attributes) ||
 			!bytes.Equal(a[i].Password, b[i].Password) ||
 			a[i].Level != b[i].Level ||
 			!bytes.Equal(a[i].LockedSecret, b[i].LockedSecret) ||
 			!a[i].CreatedAt.Equal(b[i].CreatedAt) ||
 			!a[i].UpdatedAt.Equal(b[i].UpdatedAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalStringMaps(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
 			return false
 		}
 	}
@@ -1224,6 +1240,14 @@ func clonePasswordRecord(r PasswordRecord) PasswordRecord {
 	out := r
 	out.Password = append([]byte(nil), r.Password...)
 	out.LockedSecret = append([]byte(nil), r.LockedSecret...)
+	if len(r.Attributes) > 0 {
+		out.Attributes = make(map[string]string, len(r.Attributes))
+		for k, v := range r.Attributes {
+			out.Attributes[k] = v
+		}
+	} else {
+		out.Attributes = nil
+	}
 	return out
 }
 

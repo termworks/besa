@@ -262,6 +262,7 @@ func runLegacyRoot(args []string, svc *credentialService) error {
 	if fs.NArg() > 0 {
 		return usageError{fmt.Errorf("unexpected argument %q (run `secy help`)", fs.Arg(0))}
 	}
+	markServeFlags(fs, &opts)
 
 	actionCount := 0
 	for _, set := range []bool{showVersion, tpmSelftest, listFlag, forgetSel != "", rekeyMode != ""} {

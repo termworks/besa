@@ -85,6 +85,7 @@ serve)
 		'-auto-approve[approve every request without prompting (testing only)]' \
 		'-passphrase-fd[read the vault passphrase from this file descriptor]:fd:(0)' \
 		'-v[log every CTAPHID frame]' \
+		'-secrets=-[expose password vault over org.freedesktop.secrets (default true)]::bool:(true false)' \
 		'-broker[enable Unix socket broker on /run/secy/secy.sock]' \
 		'-broker-socket[Unix socket path for broker mode]:socket:_files' \
 		'-broker-user[login user authorized for broker SO_PEERCRED and fprintd]:user:_users' \
@@ -112,6 +113,7 @@ _arguments -S \
 	'-new-passphrase-fd[read the new passphrase for -rekey from this fd]:fd:(0)' \
 	'-tpm-selftest[seal and unseal a test secret, then exit]' \
 	'-v[log every CTAPHID frame]' \
+	'-secrets=-[expose password vault over org.freedesktop.secrets (default true)]::bool:(true false)' \
 	'-broker[enable Unix socket broker on /run/secy/secy.sock]' \
 	'-broker-socket[Unix socket path for broker mode]:socket:_files' \
 	'-broker-user[login user authorized for broker SO_PEERCRED and fprintd]:user:_users' \

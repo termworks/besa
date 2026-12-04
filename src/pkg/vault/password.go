@@ -28,23 +28,34 @@ type passwordExportEnvelope struct {
 
 // PasswordMetadata is a secret-free projection used for listing.
 type PasswordMetadata struct {
-	Name      string    `json:"name"`
-	Username  string    `json:"username,omitempty"`
-	URL       string    `json:"url,omitempty"`
-	Level     uint8     `json:"level"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Name        string            `json:"name"`
+	Username    string            `json:"username,omitempty"`
+	URL         string            `json:"url,omitempty"`
+	Attributes  map[string]string `json:"attributes,omitempty"`
+	ContentType string            `json:"content_type,omitempty"`
+	Level       uint8             `json:"level"`
+	CreatedAt   time.Time         `json:"created_at"`
+	UpdatedAt   time.Time         `json:"updated_at"`
 }
 
 // ToPasswordMetadata projects a password record without secret material.
 func ToPasswordMetadata(r PasswordRecord) PasswordMetadata {
+	var attrs map[string]string
+	if len(r.Attributes) > 0 {
+		attrs = make(map[string]string, len(r.Attributes))
+		for k, v := range r.Attributes {
+			attrs[k] = v
+		}
+	}
 	return PasswordMetadata{
-		Name:      r.Name,
-		Username:  r.Username,
-		URL:       r.URL,
-		Level:     r.Level,
-		CreatedAt: r.CreatedAt,
-		UpdatedAt: r.UpdatedAt,
+		Name:        r.Name,
+		Username:    r.Username,
+		URL:         r.URL,
+		Attributes:  attrs,
+		ContentType: r.ContentType,
+		Level:       r.Level,
+		CreatedAt:   r.CreatedAt,
+		UpdatedAt:   r.UpdatedAt,
 	}
 }
 
@@ -77,6 +88,20 @@ func ValidatePasswordRecord(r PasswordRecord, requireTimestamps bool) error {
 	}
 	if err := ValidateTextField("url", r.URL, MaxFieldBytes, true); err != nil {
 		return err
+	}
+	if err := ValidateTextField("content_type", r.ContentType, MaxNameBytes, true); err != nil {
+		return err
+	}
+	if len(r.Attributes) > 64 {
+		return fmt.Errorf("too many attributes (%d, max 64)", len(r.Attributes))
+	}
+	for k, v := range r.Attributes {
+		if err := ValidateTextField("attribute key", k, MaxNameBytes, false); err != nil {
+			return err
+		}
+		if err := ValidateTextField("attribute value", v, MaxFieldBytes, true); err != nil {
+			return err
+		}
 	}
 	if r.Level > LevelTPMPAMPhrase {
 		return fmt.Errorf("invalid security level %d (want 0, 1, or 2)", r.Level)
@@ -262,4 +287,43 @@ func (v *Vault) RemovePasswords(pred func(PasswordRecord) bool) ([]PasswordRecor
 		return v.saveLocked()
 	})
 	return gone, err
+}
+
+// UpdatePassword mutates one matching password record in place under lock.
+func (v *Vault) UpdatePassword(name string, fn func(*PasswordRecord) error) (PasswordRecord, error) {
+	var updated PasswordRecord
+	err := v.WithExclusiveTx(func() error {
+		if v.kind != KindPassword {
+			return errors.New("not a password vault")
+		}
+		idx := -1
+		for i := range v.passwords.Entries {
+			if v.passwords.Entries[i].Name == name {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("password %q not found", name)
+		}
+		cand := clonePasswordRecord(v.passwords.Entries[idx])
+		if err := fn(&cand); err != nil {
+			return err
+		}
+		if cand.Name != name {
+			for i, existing := range v.passwords.Entries {
+				if i != idx && existing.Name == cand.Name {
+					return fmt.Errorf("password %q already exists", cand.Name)
+				}
+			}
+		}
+		if err := ValidatePasswordRecord(cand, false); err != nil {
+			return err
+		}
+		cand.UpdatedAt = time.Now().UTC()
+		v.passwords.Entries[idx] = cand
+		updated = clonePasswordRecord(cand)
+		return v.saveLocked()
+	})
+	return updated, err
 }
