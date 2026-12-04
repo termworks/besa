@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.1] - 2026-12-04
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Shorten PQ keys and fix recipient label
+
 ## [0.3.0] - 2026-12-04
 
 ### <!-- 0 -->⛰️  Features
