@@ -5,7 +5,6 @@ package main
 
 import (
 	"crypto/ecdsa"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -19,8 +18,8 @@ import (
 type authenticator struct {
 	vault    *vault
 	approver approver
-	verifier *fingerprintVerifier // nil when biometric UV is off
-	strictUV bool                 // if set, a broken sensor denies instead of falling back
+	verifier biometricVerifier // nil when biometric UV is off
+	strictUV bool              // if set, a broken sensor denies instead of falling back
 	// fingerprintConsent drops the click-to-approve menu and treats the
 	// fingerprint touch as both consent and verification, the way Touch ID and
 	// Windows Hello do. The notification names the site before the scan, so
@@ -179,7 +178,7 @@ func (a *authenticator) getInfo() []byte {
 }
 
 func (a *authenticator) selection() []byte {
-	choice, err := a.approver.confirm("Use Llavero for this site?", []string{"Use it", "Cancel"})
+	choice, err := a.approver.confirm("Use Secy for this site?", []string{"Use it", "Cancel"})
 	if err != nil || choice != "Use it" {
 		return []byte{statusOperationDenied}
 	}
@@ -235,7 +234,11 @@ func (a *authenticator) makeCredential(body []byte) []byte {
 		return []byte{statusOperationDenied}
 	}
 
-	cred, priv, err := a.vault.addCredential(req.RP, req.User)
+	cred, priv, excluded, err := a.vault.addCredentialIfNotExcluded(req.RP, req.User, req.ExcludeList)
+	if excluded {
+		a.logf("makeCredential: %s already has a credential in the exclude list", req.RP.ID)
+		return []byte{statusCredentialExcluded}
+	}
 	if err != nil {
 		a.logf("makeCredential: vault write failed: %v", err)
 		return []byte{statusOther}
@@ -326,28 +329,14 @@ func (a *authenticator) getAssertion(body []byte) []byte {
 		}
 	}
 
-	priv, err := parsePrivateKey(chosen.PrivateKey)
+	// Revalidate credential presence, persist sign count, and sign inside one lock transaction.
+	chosen, count, authData, sig, err := a.vault.signAssertionTx(req.RPID, chosen.ID, req.AllowList, req.ClientDataHash)
 	if err != nil {
-		a.logf("getAssertion: stored key unusable: %v", err)
-		return []byte{statusOther}
-	}
-
-	count, err := a.vault.bumpSignCount(chosen.ID)
-	if err != nil {
-		a.logf("getAssertion: could not persist sign count: %v", err)
-		return []byte{statusOther}
-	}
-
-	authData := buildAuthData(req.RPID, flagUserPresent|flagUserVerified, count, nil)
-
-	// The signature covers authData concatenated with the client data hash.
-	// Getting this concatenation wrong is the single most common way an
-	// authenticator produces assertions no RP will accept.
-	signed := append(append([]byte{}, authData...), req.ClientDataHash...)
-	digest := sha256.Sum256(signed)
-	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
-	if err != nil {
-		a.logf("getAssertion: signing failed: %v", err)
+		if strings.Contains(err.Error(), "no longer present") {
+			a.logf("getAssertion: credential disappeared before signing for %s", req.RPID)
+			return []byte{statusNoCredentials}
+		}
+		a.logf("getAssertion: %v", err)
 		return []byte{statusOther}
 	}
 

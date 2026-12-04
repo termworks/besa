@@ -1,17 +1,19 @@
-# llavero
+# secy
 
-A software FIDO2 authenticator for Linux. It registers a virtual FIDO HID
-device with the kernel, so browsers discover it exactly the way they discover a
-hardware security key: no browser extension, no native messaging host, no
-account, no daemon socket to go wrong.
+A software FIDO2 authenticator and encrypted password/passkey manager for Linux.
+`secy serve` registers a virtual FIDO HID device with the kernel, so browsers
+discover it the same way they discover a hardware security key: no browser
+extension, no native messaging host, no account, no daemon socket.
 
-Passkeys live in a single AES-256-GCM encrypted file, sealed to this machine's
-TPM, and every use requires a fingerprint.
-
-*Llavero* is Spanish for keyring.
+Passkeys and passwords live in separate AES-256-GCM encrypted vaults
+(`~/.local/share/secy/vault.pkv` and `~/.local/share/secy/vault.pkv.passwords`),
+optionally sealed to this machine's TPM, and managed through two symmetric
+command groups (`secy password ...` and `secy passkey ...`) with strict
+fingerprint verification, shared locking, crash-safe transactions, rekeying,
+and encrypted backups.
 
 ```
-$ llavero -list
+$ secy passkey list
 SITE                  ACCOUNT          CREDENTIAL         USES  CREATED
 dash.cloudflare.com   89fd29a150f3...  e2f02eed7cb9df6b      8  2026-09-17 20:54
 webauthn.io           alice            42e0a5c37ed7ef9e      7  2026-09-17 19:53
@@ -69,18 +71,18 @@ A start time from before your `usermod` means it is still running with the old
 groups, and so is every service it launched.
 
 Then install the binary where the user unit looks for it
-(`~/.local/bin/llavero`):
+(`~/.local/bin/secy`):
 
 ```sh
 # from a clone
-go build -o llavero . && install -m755 llavero ~/.local/bin/
+go build -o secy . && install -m755 secy ~/.local/bin/
 
 # or, without cloning
-GOBIN=~/.local/bin go install github.com/xe-nvdk/llavero@latest
+GOBIN=~/.local/bin go install github.com/termworks/secy@latest
 ```
 
 `go install` writes to `GOBIN`, or to `$(go env GOPATH)/bin` if that is
-unset. The user unit's `ExecStart` is `%h/.local/bin/llavero`, so set
+unset. The user unit's `ExecStart` is `%h/.local/bin/secy`, so set
 `GOBIN` rather than copying afterwards. Neither command installs the udev
 rules, the systemd unit, the man page, or the shell completions. Those
 live in [`packaging/`](packaging/); copy them as that README describes, or
@@ -89,8 +91,9 @@ keep using the udev snippets above.
 Then:
 
 ```sh
-llavero -unlock tpm          # creates the vault, no passphrase needed
-systemctl --user enable --now llavero.service
+secy passkey init --unlock tpm    # creates the passkey vault, no passphrase needed
+secy password init --unlock tpm   # creates the password vault
+systemctl --user enable --now secy.service
 ```
 
 No udev rule is needed for the HID node itself. Arch already ships
@@ -115,53 +118,102 @@ gets no `uaccess` ACL and the browser cannot open it.
 | `tpm` | TPM-sealed secret | **yes** |
 | `tpm+passphrase` | both | no |
 
-The mode is recorded in the vault header, so the daemon only asks for what that
-vault actually needs. Migrate between modes with `-rekey`, which backs the file
-up first and refuses to report success until the rewritten vault reopens with
-the expected credential count:
+The mode is recorded in the vault header, so the daemon and CLI only ask for
+what that vault actually needs. Migrate between modes or rotate the master
+passphrase (including same-mode rekey) with `rekey`, which stages and verifies
+all records, saves an encrypted recovery backup of the live vault and TPM blob,
+and commits atomically through a recoverable transaction journal:
 
 ```sh
-llavero -rekey tpm
+secy passkey rekey tpm
+secy password rekey --new-passphrase-fd 3 tpm+passphrase
 ```
 
-### Managing passkeys
+### Managing passwords and passkeys
+
+Both `secy password` and `secy passkey` share the exact same lifecycle actions
+(`init`, `add`, `list`, `get`, `delete`, `rekey`, `backup`, `restore`) plus the
+aliases `export` (`get --json`) and `import` (`add --input FILE`). Options must
+precede positional arguments. Every management action requires a fresh
+fingerprint check and fails closed when hardware is unavailable.
 
 ```sh
-llavero -list                    # what is stored
-llavero -forget dash.example.com # delete by site
-llavero -forget 02fe624b         # or by credential id prefix
+# Initialize either kind with identical unlock options
+secy password init --unlock tpm
+secy passkey init --unlock tpm
+
+# Passwords
+secy password add --username trim --url https://example.com example/personal
+secy password list
+secy password list --json
+secy password get example/personal
+secy password get --json --output password-record.json example/personal
+secy password export --output password-record.json example/personal
+secy password import --input password-record.json
+secy password add --replace --username trim example/personal
+secy password delete example/personal
+
+# Passkeys (add/get import and export complete records including private keys)
+secy passkey list
+secy passkey list --json
+secy passkey get --output passkey-record.json CREDENTIAL_ID
+secy passkey export --output passkey-record.json CREDENTIAL_ID
+secy passkey add --input passkey-record.json
+secy passkey import --input passkey-record.json
+secy passkey add --replace --input passkey-record.json
+secy passkey delete CREDENTIAL_ID
+secy passkey delete --all dash.example.com
+
+# Backups and restore
+secy password backup --output passwords.backup
+secy passkey backup --output passkeys.backup
+secy password restore --input passwords.backup
+secy passkey restore --input passkeys.backup
 ```
 
-`-forget` shows what it will delete and asks you to type the site name back.
-It refuses to run while the service has that same vault open, because the
-daemon holds its own copy in memory and its next write would resurrect
-anything deleted underneath it.
+Notes on passkey import/export and backups:
 
-### Exporting a portable backup
+- Importing a passkey record does **not** register it with a website; website
+  registration still happens through FIDO2/WebAuthn (`secy serve`).
+- Imported passkeys can authenticate only where their credential ID and public
+  key are already registered. Restoring an older counter or using cloned
+  credentials concurrently can trigger relying-party clone detection.
+- `backup` writes a mode-0600 versioned bundle containing both the encrypted
+  vault and its TPM blob (if any). A TPM-bound backup still only decrypts on
+  the machine that sealed it; use `export`/`get` for portable plaintext
+  transfer, or rekey a duplicate to `passphrase` mode.
+- Every writer (both `secy serve` and CLI commands) coordinates through a
+  shared in-process mutex and advisory OS lock (`<vault>.lock`) plus a
+  recoverable transaction journal (`<vault>.tx`). Live daemon operations reload
+  the latest encrypted vault on each transaction so concurrent CLI edits are
+  never overwritten. If a vault is externally rekeyed to a new passphrase, the
+  running daemon clears its stale key and returns an error until restarted.
 
-TPM binding means a copy of `vault.pkv` plus `vault.pkv.tpm` only works on the
-machine that sealed it. That is the point, but it also means those files are
-not a recovery plan: lose the board and they decrypt to nothing.
+Legacy single-dash aliases (`secy -list`, `secy -forget ...`, `secy -rekey ...`,
+`secy -tpm-selftest`, `secy -version`, and daemon flags without `serve`) remain
+supported and route through the shared implementations.
+
+### Exporting a portable passphrase backup
+
+TPM binding means a copy of `vault.pkv` plus `vault.pkv.tpm` (or a TPM-mode
+`secy backup` bundle) only works on the machine that sealed it. That is the
+point, but it also means those files are not a cross-machine recovery plan:
+lose the board and they decrypt to nothing.
 
 To make a copy that opens anywhere with a passphrase, rekey a duplicate rather
 than the live vault:
 
 ```sh
-cp ~/.local/share/llavero/vault.pkv     /tmp/portable.pkv
-cp ~/.local/share/llavero/vault.pkv.tpm /tmp/portable.pkv.tpm
-llavero -vault /tmp/portable.pkv -rekey passphrase
-rm /tmp/portable.pkv.tpm /tmp/portable.pkv.bak-*
+cp ~/.local/share/secy/vault.pkv     /tmp/portable.pkv
+cp ~/.local/share/secy/vault.pkv.tpm /tmp/portable.pkv.tpm
+secy passkey rekey --vault /tmp/portable.pkv passphrase
+rm /tmp/portable.pkv.tpm /tmp/portable.pkv.bak-*.backup
 ```
 
-Both files must be copied: the rekey has to unseal the original secret before
-it can re-encrypt under a passphrase. The result holds every credential and is
-independent of this machine. The live vault is untouched.
-
-Store it somewhere you would store a recovery code, and redo it after
-registering a passkey you care about. Verify it with:
+Verify it with:
 
 ```sh
-llavero -vault /tmp/portable.pkv -list
+secy passkey list --vault /tmp/portable.pkv
 ```
 
 ### Flags
@@ -180,10 +232,10 @@ llavero -vault /tmp/portable.pkv -list
 | `-auto-approve` | approve everything without prompting. Testing only |
 | `-v` | log every CTAPHID frame |
 
-`llavero -h` prints the same list with defaults. The man page (`llavero(1)`)
+`secy -h` prints the same list with defaults. The man page (`secy(1)`)
 is the full reference.
 
-`-version` prints `llavero <version> (<commit>, <commit date>)`. A plain
+`-version` prints `secy <version> (<commit>, <commit date>)`. A plain
 `go build` or `go install` fills these from the metadata Go embeds. Release
 builds stamp them explicitly, with the tag's `v` prefix (a bare `0.1.0` is
 printed as `v0.1.0` anyway):
@@ -191,7 +243,7 @@ printed as `v0.1.0` anyway):
 ```sh
 go build -ldflags "-X main.version=v0.1.0 \
   -X main.commit=$(git rev-parse --short HEAD) \
-  -X main.commitDate=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%d --format=%cd)" -o llavero .
+  -X main.commitDate=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%d --format=%cd)" -o secy .
 ```
 
 ## Security model
@@ -216,9 +268,17 @@ at your unlocked laptop and your accounts. Every registration and every
 sign-in requires a scan, on top of an explicit desktop approval that names the
 site.
 
-Other properties:
+Other properties and security boundary:
 
-- Private keys are P-256, generated locally, and never leave the vault.
+- **TPM wrapping** protects vault encryption material against use on another
+  TPM; it does not turn the stored passkeys into non-exportable TPM signing
+  keys.
+- **Passkey private keys are software P-256 key material** stored in the
+  encrypted vault. Full export/import is explicitly supported via
+  `secy passkey get`/`export` and `add`/`import`.
+- **Fingerprint authorization is enforced by software** via `fprintd` over
+  D-Bus (with pinned service-owner verification), not cryptographic biometric
+  attestation to the TPM.
 - Attestation is `"none"`. A software authenticator cannot honestly attest to
   anything, and self-attestation would not change that.
 - `authenticatorReset` is refused. Wiping every passkey on an unauthenticated
@@ -226,13 +286,12 @@ Other properties:
 
 What this does **not** protect against:
 
-- **Malware already running as you.** It can ask the TPM to unseal, exactly as
-  the daemon does. The fingerprint prompt is the backstop, which is why the
-  service runs with `-uv-strict`.
+- **Same-user code or root/kernel compromise.** Another process running as you
+  with access to the vault files and TPM device can request TPM unsealing
+  directly; root/kernel compromise is outside the application's boundary.
 - **Losing the machine's TPM.** A cleared TPM, a board replacement, or a wiped
-  `~/.local/share/llavero/` means the passkeys are gone. Keep another
-  sign-in method on anything that matters, and back up the vault plus its
-  `.tpm` blob, understanding that the pair only works on this machine.
+  `~/.local/share/secy/` means TPM-only vaults cannot decrypt. Keep portable
+  backups or another sign-in method on anything that matters.
 
 ### Process hardening
 
@@ -296,8 +355,8 @@ wire structs rather than importing the daemon's, so an encoding mistake cannot
 cancel itself out across both sides.
 
 ```sh
-go build -o llavero . && go build -o ctaptest ./cmd/ctaptest
-./llavero -vault /tmp/test.pkv -auto-approve -passphrase-fd 0 <<< 'testpass123' &
+go build -o secy . && go build -o ctaptest ./cmd/ctaptest
+./secy -vault /tmp/test.pkv -auto-approve -passphrase-fd 0 <<< 'testpass123' &
 ./ctaptest /dev/hidrawN        # the daemon logs which node it became
 ```
 
@@ -309,7 +368,7 @@ that an unregistered relying party gets `NO_CREDENTIALS`.
 Pass `-state FILE` to register in one run and verify in a later one, which is
 how the across-restart and across-rekey checks work.
 
-`llavero -tpm-selftest` exercises the TPM path on its own: seal, unseal,
+`secy -tpm-selftest` exercises the TPM path on its own: seal, unseal,
 confirm two seals differ, and confirm a corrupted blob is rejected.
 
 

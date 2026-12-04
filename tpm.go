@@ -31,6 +31,24 @@ const (
 	tpmSecretLen = 32
 )
 
+type tpmProvider interface {
+	available() error
+	seal(secret []byte) ([]byte, error)
+	unseal(blob []byte) ([]byte, error)
+}
+
+type linuxTPMProvider struct{}
+
+func (linuxTPMProvider) available() error                   { return linuxTPMAvailable() }
+func (linuxTPMProvider) seal(secret []byte) ([]byte, error) { return linuxSealToTPM(secret) }
+func (linuxTPMProvider) unseal(blob []byte) ([]byte, error) { return linuxUnsealFromTPM(blob) }
+
+var activeTPM tpmProvider = linuxTPMProvider{}
+
+func tpmAvailable() error                       { return activeTPM.available() }
+func sealToTPM(secret []byte) ([]byte, error)   { return activeTPM.seal(secret) }
+func unsealFromTPM(blob []byte) ([]byte, error) { return activeTPM.unseal(blob) }
+
 // sealedObjectTemplate describes a keyedHash object holding opaque data.
 // FixedTPM and FixedParent are what make the blob non-duplicable: the TPM
 // refuses to export it, so it cannot be migrated to another machine.
@@ -45,7 +63,7 @@ var sealedObjectTemplate = tpm2.TPMTPublic{
 	},
 }
 
-func tpmAvailable() error {
+func linuxTPMAvailable() error {
 	f, err := os.OpenFile(tpmDevice, os.O_RDWR, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
@@ -91,8 +109,8 @@ func withPrimary(fn func(tpm transport.TPM, srk tpm2.AuthHandle) error) error {
 	})
 }
 
-// sealToTPM seals secret and returns a blob to store on disk.
-func sealToTPM(secret []byte) ([]byte, error) {
+// linuxSealToTPM seals secret and returns a blob to store on disk.
+func linuxSealToTPM(secret []byte) ([]byte, error) {
 	var blob []byte
 	err := withPrimary(func(tpm transport.TPM, srk tpm2.AuthHandle) error {
 		create := tpm2.Create{
@@ -116,9 +134,8 @@ func sealToTPM(secret []byte) ([]byte, error) {
 	return blob, err
 }
 
-// unsealFromTPM recovers the secret from a blob produced by sealToTPM on this
-// same machine.
-func unsealFromTPM(blob []byte) ([]byte, error) {
+// linuxUnsealFromTPM recovers the secret from a blob produced by sealToTPM.
+func linuxUnsealFromTPM(blob []byte) ([]byte, error) {
 	pubBytes, privBytes, err := decodeBlob(blob)
 	if err != nil {
 		return nil, err

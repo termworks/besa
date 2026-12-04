@@ -1,0 +1,91 @@
+# bash completion for secy
+# Install as /usr/share/bash-completion/completions/secy
+# or: source packaging/completions/secy.bash
+
+_secy() {
+	local cur prev cmd sub
+	COMPREPLY=()
+	cur="${COMP_WORDS[COMP_CWORD]}"
+	prev="${COMP_WORDS[COMP_CWORD-1]}"
+	cmd="${COMP_WORDS[1]:-}"
+	sub="${COMP_WORDS[2]:-}"
+
+	local top="password passkey serve tpm-selftest version help"
+	local actions="init add list get delete rekey backup restore export import"
+	local modes="passphrase tpm tpm+passphrase"
+	local uv="fingerprint prompt"
+	local consent="prompt fingerprint"
+
+	local cred_opts="--vault --unlock --passphrase-fd --new-passphrase-fd --input --output --backup --json --replace --yes --all --mlock --mlock=false --help"
+	local pw_add_opts="$cred_opts --username --url --password-fd"
+	local serve_opts="-vault -unlock -uv -uv-strict -consent -uv-grace -mlock -mlock=false -auto-approve -passphrase-fd -v -h"
+	local opts="-vault -unlock -rekey -uv -uv-strict -consent -uv-grace
+		-mlock -mlock=false -list -forget -auto-approve
+		-passphrase-fd -new-passphrase-fd -tpm-selftest -v -version -h"
+
+	case "$prev" in
+	-vault|--vault|--input|--output|--backup)
+		mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+		return
+		;;
+	-unlock|--unlock|-rekey)
+		mapfile -t COMPREPLY < <(compgen -W "$modes" -- "$cur")
+		return
+		;;
+	-uv)
+		mapfile -t COMPREPLY < <(compgen -W "$uv" -- "$cur")
+		return
+		;;
+	-consent)
+		mapfile -t COMPREPLY < <(compgen -W "$consent" -- "$cur")
+		return
+		;;
+	-uv-grace)
+		mapfile -t COMPREPLY < <(compgen -W "0 5s 10s" -- "$cur")
+		return
+		;;
+	-passphrase-fd|--passphrase-fd|-new-passphrase-fd|--new-passphrase-fd|--password-fd)
+		mapfile -t COMPREPLY < <(compgen -W "0" -- "$cur")
+		return
+		;;
+	-forget)
+		return
+		;;
+	esac
+
+	if [[ "$COMP_CWORD" -eq 1 ]]; then
+		if [[ "$cur" == -* ]]; then
+			mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
+		else
+			mapfile -t COMPREPLY < <(compgen -W "$top" -- "$cur")
+		fi
+		return
+	fi
+
+	case "$cmd" in
+	password|passkey)
+		if [[ "$COMP_CWORD" -eq 2 ]]; then
+			mapfile -t COMPREPLY < <(compgen -W "$actions --help" -- "$cur")
+			return
+		fi
+		if [[ "$sub" == "rekey" && "$cur" != -* ]]; then
+			mapfile -t COMPREPLY < <(compgen -W "$modes" -- "$cur")
+			return
+		fi
+		if [[ "$cmd" == "password" && "$sub" == "add" ]]; then
+			mapfile -t COMPREPLY < <(compgen -W "$pw_add_opts" -- "$cur")
+		else
+			mapfile -t COMPREPLY < <(compgen -W "$cred_opts" -- "$cur")
+		fi
+		return
+		;;
+	serve)
+		mapfile -t COMPREPLY < <(compgen -W "$serve_opts" -- "$cur")
+		return
+		;;
+	esac
+
+	mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
+}
+
+complete -F _secy secy

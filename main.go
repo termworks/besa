@@ -1,29 +1,21 @@
 package main
 
-// llavero: a software FIDO2 authenticator for Linux.
-//
-// It registers a virtual FIDO HID device with the kernel, so browsers discover
-// it the same way they discover a hardware security key: no extension, no
-// native messaging host, no browser configuration.
+// secy: software FIDO2 authenticator and encrypted password/passkey manager for Linux.
 
 import (
 	"bytes"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
-
-	"golang.org/x/term"
 )
 
-// aaguid identifies the authenticator model, not the user or the installation.
-// It is public and intentionally fixed across installs.
 var aaguid = [16]byte{
 	0x9d, 0x3a, 0x5b, 0x71, 0x2c, 0x84, 0x4e, 0x1f,
 	0xa7, 0x60, 0xc3, 0x18, 0xe5, 0x02, 0xbb, 0x46,
@@ -32,7 +24,7 @@ var aaguid = [16]byte{
 var verbose bool
 
 func logf(format string, args ...any) {
-	fmt.Printf("%s  %s\n", time.Now().Format("15:04:05.000"), fmt.Sprintf(format, args...))
+	fmt.Fprintf(os.Stderr, "%s  %s\n", time.Now().Format("15:04:05.000"), fmt.Sprintf(format, args...))
 }
 
 func vlogf(format string, args ...any) {
@@ -41,70 +33,212 @@ func vlogf(format string, args ...any) {
 	}
 }
 
-type options struct {
+type serveOptions struct {
 	vaultPath   string
 	unlock      string
-	rekeyTo     string
 	uv          string
 	uvStrict    bool
 	consent     string
 	uvGrace     time.Duration
-	list        bool
-	forget      string
 	mlock       bool
 	autoApprove bool
 	passFD      int
-	newPassFD   int
+	verbose     bool
 }
+
+type usageError struct{ err error }
+
+func (u usageError) Error() string { return u.err.Error() }
+func (u usageError) Unwrap() error { return u.err }
 
 func main() {
 	loadBuildInfo()
-
-	var (
-		opts        options
-		showVersion = flag.Bool("version", false, "print version, commit hash and commit date, then exit")
-		tpmSelftest = flag.Bool("tpm-selftest", false, "seal and unseal a test secret, then exit")
-		verboseFlag = flag.Bool("v", false, "log every CTAPHID frame")
-	)
-	flag.StringVar(&opts.vaultPath, "vault", defaultVaultPath(), "path to the encrypted vault file")
-	flag.StringVar(&opts.unlock, "unlock", "passphrase", "unlock mode for a NEW vault: passphrase, tpm, or tpm+passphrase")
-	flag.StringVar(&opts.rekeyTo, "rekey", "", "re-encrypt an existing vault under this unlock mode, then exit")
-	flag.StringVar(&opts.uv, "uv", "fingerprint", "user verification: fingerprint or prompt")
-	flag.BoolVar(&opts.uvStrict, "uv-strict", false, "deny when the fingerprint sensor is unusable instead of falling back to the prompt")
-	flag.StringVar(&opts.consent, "consent", "prompt", "how to take consent: prompt (click to approve, then touch) or fingerprint (touch only)")
-	flag.DurationVar(&opts.uvGrace, "uv-grace", 5*time.Second, "reuse a just-completed fingerprint scan for repeat requests from the SAME site (0 disables)")
-	flag.BoolVar(&opts.mlock, "mlock", true, "lock memory so keys cannot be written to swap")
-	flag.BoolVar(&opts.list, "list", false, "list stored passkeys, then exit")
-	flag.StringVar(&opts.forget, "forget", "", "delete passkeys matching a site or a credential id prefix, then exit")
-	flag.BoolVar(&opts.autoApprove, "auto-approve", false, "approve every request without prompting (testing only)")
-	flag.IntVar(&opts.passFD, "passphrase-fd", -1, "read the vault passphrase from this file descriptor")
-	flag.IntVar(&opts.newPassFD, "new-passphrase-fd", -1, "read the NEW passphrase for -rekey from this file descriptor")
-	flag.Parse()
-	verbose = *verboseFlag
-
-	if *showVersion {
-		fmt.Println(versionLine())
-		return
-	}
-
-	if *tpmSelftest {
-		if err := runTPMSelftest(); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		return
-	}
-
-	if err := run(opts); err != nil {
-		fmt.Fprintf(os.Stderr, "\nerror: %v\n", err)
-		os.Exit(1)
-	}
+	svc := newDefaultCredentialService()
+	os.Exit(runCLI(os.Args[1:], svc))
 }
 
-// loadVault opens an existing vault or creates one, asking only for the
-// factors the vault's own mode requires.
-func loadVault(opts options) (*vault, error) {
-	_, statErr := os.Stat(opts.vaultPath)
+// runCLI dispatches top-level subcommands and backward-compatible root flags.
+func runCLI(args []string, svc *credentialService) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "password":
+			return finishCLI(svc.stderr, runCredentialCommand(svc, kindPassword, args[1:]))
+		case "passkey":
+			return finishCLI(svc.stderr, runCredentialCommand(svc, kindPasskey, args[1:]))
+		case "serve":
+			return finishCLI(svc.stderr, runServeCommand(args[1:], svc))
+		case "tpm-selftest":
+			if len(args) > 1 {
+				if isHelpArg(args[1]) {
+					fmt.Fprintln(svc.stderr, "Usage: secy tpm-selftest")
+					return 0
+				}
+				return finishCLI(svc.stderr, usageError{fmt.Errorf("unexpected argument %q for tpm-selftest", args[1])})
+			}
+			return finishCLI(svc.stderr, runTPMSelftest(svc.stdout))
+		case "version":
+			if len(args) > 1 {
+				if isHelpArg(args[1]) {
+					fmt.Fprintln(svc.stderr, "Usage: secy version")
+					return 0
+				}
+				return finishCLI(svc.stderr, usageError{fmt.Errorf("unexpected argument %q for version", args[1])})
+			}
+			fmt.Fprintln(svc.stdout, versionLine())
+			return 0
+		case "help", "-h", "--help":
+			printRootHelp(svc.stderr)
+			return 0
+		}
+		if !strings.HasPrefix(args[0], "-") {
+			return finishCLI(svc.stderr, usageError{fmt.Errorf("unknown command %q (run `secy help`)", args[0])})
+		}
+	}
+
+	return finishCLI(svc.stderr, runLegacyRoot(args, svc))
+}
+
+func finishCLI(stderr io.Writer, err error) int {
+	if err == nil {
+		return 0
+	}
+	fmt.Fprintf(stderr, "error: %v\n", err)
+	var ue usageError
+	if errors.As(err, &ue) {
+		return 2
+	}
+	return 1
+}
+
+func bindServeFlags(fs *flag.FlagSet, opts *serveOptions) {
+	fs.StringVar(&opts.vaultPath, "vault", defaultVaultPath(), "path to the encrypted passkey vault file")
+	fs.StringVar(&opts.unlock, "unlock", "passphrase", "unlock mode for a NEW vault: passphrase, tpm, or tpm+passphrase")
+	fs.StringVar(&opts.uv, "uv", "fingerprint", "user verification: fingerprint or prompt")
+	fs.BoolVar(&opts.uvStrict, "uv-strict", false, "deny when the fingerprint sensor is unusable instead of falling back to the prompt")
+	fs.StringVar(&opts.consent, "consent", "prompt", "how to take consent: prompt (click to approve, then touch) or fingerprint (touch only)")
+	fs.DurationVar(&opts.uvGrace, "uv-grace", 5*time.Second, "reuse a just-completed fingerprint scan for repeat requests from the SAME site (0 disables)")
+	fs.BoolVar(&opts.mlock, "mlock", true, "lock memory so keys cannot be written to swap")
+	fs.BoolVar(&opts.autoApprove, "auto-approve", false, "approve every request without prompting (testing only)")
+	fs.IntVar(&opts.passFD, "passphrase-fd", -1, "read the vault passphrase from this file descriptor")
+	fs.BoolVar(&opts.verbose, "v", false, "log every CTAPHID frame")
+}
+
+func runServeCommand(args []string, svc *credentialService) error {
+	var opts serveOptions
+	fs := flag.NewFlagSet("secy serve", flag.ContinueOnError)
+	fs.SetOutput(svc.stderr)
+	bindServeFlags(fs, &opts)
+	fs.Usage = func() {
+		fmt.Fprintln(svc.stderr, "Usage: secy serve [OPTIONS]")
+		fmt.Fprintln(svc.stderr)
+		fmt.Fprintln(svc.stderr, "Run the virtual FIDO2 authenticator daemon.")
+		fmt.Fprintln(svc.stderr)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return usageError{err}
+	}
+	if fs.NArg() > 0 {
+		return usageError{fmt.Errorf("unexpected positional argument %q for serve", fs.Arg(0))}
+	}
+	return runServe(opts, svc)
+}
+
+// runLegacyRoot preserves existing single-dash flags while delegating management actions to the shared service.
+func runLegacyRoot(args []string, svc *credentialService) error {
+	var (
+		opts        serveOptions
+		showVersion bool
+		tpmSelftest bool
+		listFlag    bool
+		forgetSel   string
+		rekeyMode   string
+		newPassFD   int
+	)
+	fs := flag.NewFlagSet("secy", flag.ContinueOnError)
+	fs.SetOutput(svc.stderr)
+	bindServeFlags(fs, &opts)
+	fs.BoolVar(&showVersion, "version", false, "print version, commit hash and commit date, then exit")
+	fs.BoolVar(&tpmSelftest, "tpm-selftest", false, "seal and unseal a test secret, then exit")
+	fs.BoolVar(&listFlag, "list", false, "list stored passkeys, then exit (alias: `secy passkey list`)")
+	fs.StringVar(&forgetSel, "forget", "", "delete passkeys matching a site or credential id prefix (alias: `secy passkey delete`)")
+	fs.StringVar(&rekeyMode, "rekey", "", "re-encrypt an existing passkey vault under this unlock mode (alias: `secy passkey rekey`)")
+	fs.IntVar(&newPassFD, "new-passphrase-fd", -1, "read the NEW passphrase for -rekey from this file descriptor")
+	fs.Usage = func() { printRootHelp(svc.stderr) }
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return usageError{err}
+	}
+	if fs.NArg() > 0 {
+		return usageError{fmt.Errorf("unexpected argument %q (run `secy help`)", fs.Arg(0))}
+	}
+
+	actionCount := 0
+	for _, set := range []bool{showVersion, tpmSelftest, listFlag, forgetSel != "", rekeyMode != ""} {
+		if set {
+			actionCount++
+		}
+	}
+	if actionCount > 1 {
+		return usageError{errors.New("conflicting action flags; choose one action")}
+	}
+	if (listFlag || forgetSel != "" || rekeyMode != "") && opts.autoApprove {
+		return usageError{errors.New("-auto-approve is only valid for `secy serve`, not credential management")}
+	}
+	if newPassFD >= 0 && rekeyMode == "" {
+		return usageError{errors.New("-new-passphrase-fd is only valid with -rekey")}
+	}
+	if newPassFD >= 0 && opts.passFD >= 0 && newPassFD == opts.passFD {
+		return usageError{errors.New("-passphrase-fd and -new-passphrase-fd must not use the same file descriptor")}
+	}
+
+	if showVersion {
+		fmt.Fprintln(svc.stdout, versionLine())
+		return nil
+	}
+	if tpmSelftest {
+		return runTPMSelftest(svc.stdout)
+	}
+	if listFlag {
+		return svc.listRecords(kindPasskey, credentialCmdOpts{
+			vaultPath: opts.vaultPath,
+			passFD:    opts.passFD,
+			mlock:     opts.mlock,
+		})
+	}
+	if forgetSel != "" {
+		return svc.deleteRecords(kindPasskey, credentialCmdOpts{
+			vaultPath: opts.vaultPath,
+			passFD:    opts.passFD,
+			mlock:     opts.mlock,
+			selector:  forgetSel,
+		})
+	}
+	if rekeyMode != "" {
+		return svc.rekeyVault(kindPasskey, credentialCmdOpts{
+			vaultPath: opts.vaultPath,
+			passFD:    opts.passFD,
+			newPassFD: newPassFD,
+			mlock:     opts.mlock,
+			selector:  rekeyMode,
+		})
+	}
+
+	return runServe(opts, svc)
+}
+
+func loadDaemonVault(opts serveOptions, svc *credentialService) (*vault, error) {
+	canonical, err := canonicalVaultPath(opts.vaultPath)
+	if err != nil {
+		return nil, err
+	}
+	_, statErr := os.Stat(canonical)
 	isNew := errors.Is(statErr, os.ErrNotExist)
 
 	mode := modePassphrase
@@ -114,8 +248,10 @@ func loadVault(opts options) (*vault, error) {
 			return nil, err
 		}
 		mode = m
+	} else if statErr != nil {
+		return nil, statErr
 	} else {
-		m, err := readVaultHeader(opts.vaultPath)
+		m, err := readVaultHeader(canonical)
 		if err != nil {
 			return nil, err
 		}
@@ -130,7 +266,7 @@ func loadVault(opts options) (*vault, error) {
 
 	var passphrase []byte
 	if mode.needsPassphrase() {
-		p, err := readPassphrase(opts.passFD, isNew, "")
+		p, err := svc.readPassphrase(opts.passFD, isNew, "")
 		if err != nil {
 			return nil, err
 		}
@@ -139,106 +275,36 @@ func loadVault(opts options) (*vault, error) {
 	}
 
 	if isNew {
-		v, err := createVault(opts.vaultPath, mode, passphrase)
+		v, err := createTypedVault(canonical, kindPasskey, mode, passphrase)
 		if err != nil {
 			return nil, err
 		}
-		logf("created a new vault at %s (unlock: %s)", opts.vaultPath, mode)
+		logf("created a new vault at %s (unlock: %s)", canonical, mode)
 		return v, nil
 	}
 
-	v, err := openVault(opts.vaultPath, passphrase)
+	v, err := openTypedVault(canonical, kindPasskey, passphrase)
 	if err != nil {
 		return nil, err
 	}
-	logf("unlocked %s (unlock: %s, %d passkey(s))", opts.vaultPath, v.mode, v.count())
+	logf("unlocked %s (unlock: %s, %d passkey(s))", canonical, v.mode, v.count())
 	return v, nil
 }
 
-func runRekey(opts options) error {
-	newMode, err := parseUnlockMode(opts.rekeyTo)
-	if err != nil {
-		return err
-	}
-	if newMode.needsTPM() {
-		if err := tpmAvailable(); err != nil {
-			return err
-		}
-	}
-
-	v, err := loadVault(opts)
-	if err != nil {
-		return err
-	}
-	if v.mode == newMode {
-		logf("vault is already in %s mode, nothing to do", newMode)
-		return nil
-	}
-
-	// Back up before touching anything. A failed rekey must never be the
-	// reason someone loses their passkeys.
-	backup := fmt.Sprintf("%s.bak-%s", opts.vaultPath, time.Now().Format("20060102-150405"))
-	if err := copyFile(opts.vaultPath, backup); err != nil {
-		return fmt.Errorf("could not back up the vault, refusing to rekey: %w", err)
-	}
-	logf("backed up the existing vault to %s", backup)
-
-	var newPass []byte
-	if newMode.needsPassphrase() {
-		p, err := readPassphrase(opts.newPassFD, true, "new ")
-		if err != nil {
-			return err
-		}
-		defer zero(p)
-		newPass = p
-	}
-
-	if err := v.rekey(newMode, newPass); err != nil {
-		return fmt.Errorf("rekey failed (your backup at %s is still good): %w", backup, err)
-	}
-	logf("rekeyed to %s, %d passkey(s) preserved", newMode, v.count())
-
-	// Prove the new file actually opens before declaring success.
-	check, err := openVault(opts.vaultPath, newPass)
-	if err != nil {
-		return fmt.Errorf("the rekeyed vault does not reopen (restore from %s): %w", backup, err)
-	}
-	if check.count() != v.count() {
-		return fmt.Errorf("credential count changed during rekey (restore from %s)", backup)
-	}
-	logf("verified: the rekeyed vault reopens and still holds %d passkey(s)", check.count())
-	return nil
-}
-
-func run(opts options) error {
-	// First journal line after an upgrade, so a bug report can name the build
-	// without asking the user to remember which binary they installed.
+func runServe(opts serveOptions, svc *credentialService) error {
+	verbose = opts.verbose
 	logf("%s", versionLine())
-
-	// Before anything touches a key. Core dumps and ptrace are shut off first
-	// so there is no window in which a decrypted vault could escape.
 	hardenProcess(opts.mlock, logf)
 
-	if opts.rekeyTo != "" {
-		return runRekey(opts)
-	}
-	if opts.list {
-		return runList(opts)
-	}
-	if opts.forget != "" {
-		return runForget(opts)
-	}
-
-	// Check device access before asking for a passphrase, so a permissions
-	// problem does not cost the user a typed secret first.
 	if err := checkUHIDAccess(); err != nil {
 		return err
 	}
 
-	v, err := loadVault(opts)
+	v, err := loadDaemonVault(opts, svc)
 	if err != nil {
 		return err
 	}
+	defer v.close()
 
 	var ap approver
 	if opts.autoApprove {
@@ -252,17 +318,19 @@ func run(opts options) error {
 		}
 	}
 
-	var verifier *fingerprintVerifier
+	var verifier biometricVerifier
 	switch opts.uv {
 	case "fingerprint":
 		if opts.autoApprove {
-			break // testing mode skips biometrics too
+			break
 		}
-		verifier, err = newFingerprintVerifier(logf)
+		fv, err := newFingerprintVerifier(logf)
 		if err != nil {
 			logf("fingerprint verification unavailable (%v)", err)
 			logf("continuing with the desktop prompt as the only check; pass -uv prompt to silence this")
 			verifier = nil
+		} else {
+			verifier = fv
 		}
 	case "prompt":
 		logf("user verification is the desktop prompt alone")
@@ -275,8 +343,6 @@ func run(opts options) error {
 	case "prompt":
 	case "fingerprint":
 		if verifier == nil {
-			// Without a sensor this would leave no user interaction at all, so
-			// fall back rather than let a page mint passkeys in silence.
 			logf("-consent fingerprint needs a working sensor; falling back to the approval prompt")
 		} else {
 			fingerprintConsent = true
@@ -305,12 +371,10 @@ func run(opts options) error {
 	if err != nil {
 		return err
 	}
-	if err := dev.create("Llavero (virtual FIDO2)"); err != nil {
+	if err := dev.create("Secy (virtual FIDO2)"); err != nil {
 		return err
 	}
 
-	// Always tear the device down. A leaked virtual key would keep appearing
-	// in the browser's picker with nothing behind it.
 	shutdown := func() {
 		_ = dev.destroy()
 		_ = dev.f.Close()
@@ -329,7 +393,6 @@ func run(opts options) error {
 	go reportNode()
 
 	stack := newCtapHID(dev, auth.handle, vlogf)
-
 	for {
 		ev, err := dev.read()
 		if err != nil {
@@ -352,8 +415,6 @@ func run(opts options) error {
 	}
 }
 
-// checkUHIDAccess turns the usual permission failure into an actionable
-// message, since the fix is a one-line udev rule rather than anything obvious.
 func checkUHIDAccess() error {
 	f, err := os.OpenFile("/dev/uhid", os.O_RDWR, 0)
 	if err == nil {
@@ -374,107 +435,18 @@ func checkUHIDAccess() error {
 	return fmt.Errorf("opening /dev/uhid: %w", err)
 }
 
-func readPassphrase(passFD int, confirm bool, adjective string) ([]byte, error) {
-	if passFD >= 0 {
-		f := os.NewFile(uintptr(passFD), "passphrase")
-		if f == nil {
-			return nil, fmt.Errorf("file descriptor %d is not open", passFD)
-		}
-		// Read one byte at a time up to the newline. A buffered reader would
-		// read ahead and swallow whatever else the caller piped in, such as
-		// the confirmation a later prompt asks for.
-		line, err := readLine(f)
-		if err != nil && len(line) == 0 {
-			return nil, fmt.Errorf("reading passphrase from fd %d: %w", passFD, err)
-		}
-		if passFD != 0 {
-			f.Close()
-		}
-		return line, nil
-	}
-
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		return nil, errors.New("no terminal to read the passphrase from (use -passphrase-fd)")
-	}
-
-	if confirm {
-		fmt.Printf("Choose a %spassphrase (this encrypts every passkey): ", adjective)
-		first, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
-		if err != nil {
-			return nil, err
-		}
-		if len(first) < 8 {
-			zero(first)
-			return nil, errors.New("passphrase must be at least 8 characters")
-		}
-		fmt.Print("Confirm passphrase: ")
-		second, err := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
-		if err != nil {
-			return nil, err
-		}
-		defer zero(second)
-		if string(first) != string(second) {
-			zero(first)
-			return nil, errors.New("passphrases do not match")
-		}
-		fmt.Println("\nKeep this passphrase safe. There is no recovery path:")
-		fmt.Println("lose it and every passkey in the vault is gone.")
-		return first, nil
-	}
-
-	fmt.Print("Vault passphrase: ")
-	pass, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Println()
-	return pass, err
-}
-
-// readLine consumes exactly one line and not a byte more, so the rest of the
-// stream stays available to whoever reads next.
-func readLine(f *os.File) ([]byte, error) {
-	var out []byte
-	buf := make([]byte, 1)
-	for len(out) < 4096 {
-		n, err := f.Read(buf)
-		if n == 1 {
-			if buf[0] == '\n' {
-				break
-			}
-			out = append(out, buf[0])
-		}
-		if err != nil {
-			return bytes.TrimRight(out, "\r"), err
-		}
-	}
-	return bytes.TrimRight(out, "\r"), nil
-}
-
-func copyFile(src, dst string) error {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dst, data, 0o600)
-}
-
-// zero overwrites secret material so it does not linger in the heap any longer
-// than necessary.
 func zero(b []byte) {
 	for i := range b {
 		b[i] = 0
 	}
 }
 
-// reportNode tells the user which hidraw node we became, and whether they can
-// actually reach it, which is the first thing to check if a browser cannot see
-// the key.
 func reportNode() {
 	time.Sleep(400 * time.Millisecond)
 	matches, _ := filepath.Glob("/sys/class/hidraw/hidraw*")
 	for _, m := range matches {
 		data, err := os.ReadFile(filepath.Join(m, "device", "uevent"))
-		if err != nil || !strings.Contains(string(data), "llavero") {
+		if err != nil || !strings.Contains(string(data), "secy") {
 			continue
 		}
 		node := "/dev/" + filepath.Base(m)
@@ -490,9 +462,7 @@ func reportNode() {
 	logf("warning: could not locate our hidraw node")
 }
 
-// runTPMSelftest proves the TPM path works on this machine: seal a known
-// secret, unseal it, and confirm the bytes survive.
-func runTPMSelftest() error {
+func runTPMSelftest(stdout io.Writer) error {
 	if err := tpmAvailable(); err != nil {
 		return err
 	}
@@ -518,8 +488,6 @@ func runTPMSelftest() error {
 	}
 	logf("unsealed and matched")
 
-	// Two seals of the same secret must differ, or the TPM is not adding its
-	// own entropy to the wrapping and something is very wrong.
 	blob2, err := sealToTPM(secret)
 	if err != nil {
 		return err
@@ -536,131 +504,10 @@ func runTPMSelftest() error {
 	}
 	logf("a corrupted blob was correctly rejected")
 
-	fmt.Println("\nTPM selftest passed")
+	fmt.Fprintln(stdout, "TPM selftest passed")
 	return nil
 }
 
-// runList prints what is in the vault. Useful on its own, and the only way to
-// find the id of something worth deleting.
-func runList(opts options) error {
-	v, err := loadVault(opts)
-	if err != nil {
-		return err
-	}
-	creds := v.list()
-	if len(creds) == 0 {
-		fmt.Println("\nThe vault is empty.")
-		return nil
-	}
-	fmt.Printf("\n%-28s  %-34s  %-16s  %5s  %s\n", "SITE", "ACCOUNT", "CREDENTIAL", "USES", "CREATED")
-	for _, c := range creds {
-		account := c.UserName
-		if account == "" {
-			account = c.UserDisplay
-		}
-		fmt.Printf("%-28s  %-34s  %-16s  %5d  %s\n",
-			truncate(c.RPID, 28), truncate(account, 34), credIDPrefix(c.ID), c.SignCount,
-			c.CreatedAt.Local().Format("2006-01-02 15:04"))
-	}
-	fmt.Printf("\n%d passkey(s).\n", len(creds))
-	return nil
-}
-
-// runForget deletes credentials by site or by credential id prefix. It always
-// shows what it is about to remove and asks first: there is no undo, and a
-// deleted passkey may be the only way into an account.
-func runForget(opts options) error {
-	if serviceHasOpen(opts.vaultPath) {
-		return errors.New("the llavero service is running against this vault and holds its own\n" +
-			"       copy in memory, so its next write would resurrect anything deleted here.\n" +
-			"       Stop it first:  systemctl --user stop llavero.service")
-	}
-
-	v, err := loadVault(opts)
-	if err != nil {
-		return err
-	}
-
-	needle := strings.ToLower(opts.forget)
-	match := func(c storedCredential) bool {
-		return strings.ToLower(c.RPID) == needle ||
-			strings.HasPrefix(strings.ToLower(fmt.Sprintf("%x", c.ID)), needle)
-	}
-
-	var doomed []storedCredential
-	for _, c := range v.list() {
-		if match(c) {
-			doomed = append(doomed, c)
-		}
-	}
-	if len(doomed) == 0 {
-		return fmt.Errorf("nothing in the vault matches %q (try -list)", opts.forget)
-	}
-
-	fmt.Printf("\nAbout to delete %d passkey(s):\n\n", len(doomed))
-	for _, c := range doomed {
-		fmt.Printf("  %s  %s  %x  (used %d time(s))\n", c.RPID, c.UserName, c.ID[:8], c.SignCount)
-	}
-	// Echo the exact string back. Saying "type the site name" invites a near
-	// miss on values like ".dummy", where the leading dot is easy to drop.
-	fmt.Printf("\nThis cannot be undone. Type %q to confirm: ", opts.forget)
-
-	var typed string
-	fmt.Scanln(&typed)
-	if strings.ToLower(strings.TrimSpace(typed)) != needle {
-		return fmt.Errorf("confirmation did not match (wanted %q, got %q), nothing was deleted",
-			opts.forget, strings.TrimSpace(typed))
-	}
-
-	gone, err := v.remove(match)
-	if err != nil {
-		return err
-	}
-	logf("deleted %d passkey(s), %d remaining", len(gone), v.count())
-	return nil
-}
-
-// serviceHasOpen reports whether the running service is using this very vault.
-// Editing a different file while the daemon runs is harmless, so the guard is
-// scoped to the path rather than refusing whenever the service happens to be up.
-func serviceHasOpen(vaultPath string) bool {
-	out, err := exec.Command("systemctl", "--user", "is-active", "llavero.service").Output()
-	if err != nil || strings.TrimSpace(string(out)) != "active" {
-		return false
-	}
-
-	// The unit passes no -vault, so the service is on the default path. If it
-	// ever gains one, prefer what the unit actually says.
-	servicePath := defaultVaultPath()
-	if line, err := exec.Command("systemctl", "--user", "show", "-p", "ExecStart",
-		"--value", "llavero.service").Output(); err == nil {
-		fields := strings.Fields(string(line))
-		for i, f := range fields {
-			if f == "-vault" && i+1 < len(fields) {
-				servicePath = fields[i+1]
-			}
-		}
-	}
-	return sameFile(vaultPath, servicePath)
-}
-
-// sameFile compares paths after resolving symlinks, falling back to a cleaned
-// absolute comparison when a path does not exist yet.
-func sameFile(a, b string) bool {
-	resolve := func(p string) string {
-		if abs, err := filepath.Abs(p); err == nil {
-			p = abs
-		}
-		if real, err := filepath.EvalSymlinks(p); err == nil {
-			return real
-		}
-		return filepath.Clean(p)
-	}
-	return resolve(a) == resolve(b)
-}
-
-// truncate shortens s to at most n runes, ending in an ellipsis when it cuts.
-// It counts runes rather than bytes so a multi-byte character is never split.
 func truncate(s string, n int) string {
 	if n <= 0 {
 		return ""

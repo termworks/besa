@@ -1,10 +1,6 @@
 package main
 
-// User verification via fprintd.
-//
-// fprintd owns the sensor exclusively, so every check claims the device, runs
-// one verification, and releases it again. Holding the claim between requests
-// would block the login screen and polkit prompts.
+// User verification via fprintd over the system D-Bus.
 
 import (
 	"errors"
@@ -16,25 +12,131 @@ import (
 )
 
 const (
+	dbusService     = "org.freedesktop.DBus"
+	dbusPath        = "/org/freedesktop/DBus"
+	dbusIface       = "org.freedesktop.DBus"
 	fprintService   = "net.reactivated.Fprint"
 	fprintManager   = "/net/reactivated/Fprint/Manager"
 	fprintDeviceIfc = "net.reactivated.Fprint.Device"
 	fprintMgrIfc    = "net.reactivated.Fprint.Manager"
 
-	// A scan takes a couple of seconds, but the user has to notice the prompt
-	// first, and Chrome may be racing its own passkey provider for their
-	// attention. This bound only exists so a sensor that stops reporting
-	// cannot hang an authentication forever.
 	fingerprintTimeout = 35 * time.Second
 )
 
-// errNoFingerprintHardware means the sensor could not be used at all, as
-// opposed to the finger not matching. Callers treat the two very differently.
 var errNoFingerprintHardware = errors.New("fingerprint sensor unavailable")
+
+type biometricVerifier interface {
+	verify(reason string) (bool, error)
+}
+
+type fprintBus interface {
+	getNameOwner(name string) (string, error)
+	defaultDevice(owner string) (dbus.ObjectPath, error)
+	listEnrolledFingers(owner string, devPath dbus.ObjectPath, username string) ([]string, error)
+	claim(owner string, devPath dbus.ObjectPath, username string) error
+	release(owner string, devPath dbus.ObjectPath) error
+	verifyStart(owner string, devPath dbus.ObjectPath, finger string) error
+	verifyStop(owner string, devPath dbus.ObjectPath) error
+	subscribe(owner string, devPath dbus.ObjectPath) (<-chan *dbus.Signal, func(), error)
+}
+
+type systemFprintBus struct {
+	conn *dbus.Conn
+}
+
+func openSystemFprintBus() (fprintBus, error) {
+	conn, err := dbus.SystemBus()
+	if err != nil {
+		return nil, fmt.Errorf("connecting to the system bus: %w", err)
+	}
+	return &systemFprintBus{conn: conn}, nil
+}
+
+func (b *systemFprintBus) getNameOwner(name string) (string, error) {
+	var owner string
+	obj := b.conn.Object(dbusService, dbusPath)
+	if err := obj.Call(dbusIface+".GetNameOwner", 0, name).Store(&owner); err != nil {
+		return "", fmt.Errorf("%w: resolving %s owner: %v", errNoFingerprintHardware, name, err)
+	}
+	if owner == "" {
+		return "", fmt.Errorf("%w: empty owner for %s", errNoFingerprintHardware, name)
+	}
+	return owner, nil
+}
+
+func (b *systemFprintBus) defaultDevice(owner string) (dbus.ObjectPath, error) {
+	var devPath dbus.ObjectPath
+	mgr := b.conn.Object(owner, fprintManager)
+	if err := mgr.Call(fprintMgrIfc+".GetDefaultDevice", 0).Store(&devPath); err != nil {
+		return "", fmt.Errorf("%w: %v", errNoFingerprintHardware, err)
+	}
+	return devPath, nil
+}
+
+func (b *systemFprintBus) listEnrolledFingers(owner string, devPath dbus.ObjectPath, username string) ([]string, error) {
+	var fingers []string
+	dev := b.conn.Object(owner, devPath)
+	if err := dev.Call(fprintDeviceIfc+".ListEnrolledFingers", 0, username).Store(&fingers); err != nil {
+		return nil, fmt.Errorf("listing enrolled fingers: %w", err)
+	}
+	return fingers, nil
+}
+
+func (b *systemFprintBus) claim(owner string, devPath dbus.ObjectPath, username string) error {
+	return b.conn.Object(owner, devPath).Call(fprintDeviceIfc+".Claim", 0, username).Err
+}
+
+func (b *systemFprintBus) release(owner string, devPath dbus.ObjectPath) error {
+	return b.conn.Object(owner, devPath).Call(fprintDeviceIfc+".Release", 0).Err
+}
+
+func (b *systemFprintBus) verifyStart(owner string, devPath dbus.ObjectPath, finger string) error {
+	return b.conn.Object(owner, devPath).Call(fprintDeviceIfc+".VerifyStart", 0, finger).Err
+}
+
+func (b *systemFprintBus) verifyStop(owner string, devPath dbus.ObjectPath) error {
+	return b.conn.Object(owner, devPath).Call(fprintDeviceIfc+".VerifyStop", 0).Err
+}
+
+func (b *systemFprintBus) subscribe(owner string, devPath dbus.ObjectPath) (<-chan *dbus.Signal, func(), error) {
+	verifyOpts := []dbus.MatchOption{
+		dbus.WithMatchSender(owner),
+		dbus.WithMatchObjectPath(devPath),
+		dbus.WithMatchInterface(fprintDeviceIfc),
+		dbus.WithMatchMember("VerifyStatus"),
+	}
+	ownerOpts := []dbus.MatchOption{
+		dbus.WithMatchSender(dbusService),
+		dbus.WithMatchObjectPath(dbusPath),
+		dbus.WithMatchInterface(dbusIface),
+		dbus.WithMatchMember("NameOwnerChanged"),
+		dbus.WithMatchArg(0, fprintService),
+	}
+
+	if err := b.conn.AddMatchSignal(verifyOpts...); err != nil {
+		return nil, nil, fmt.Errorf("%w: subscribing to VerifyStatus: %v", errNoFingerprintHardware, err)
+	}
+	if err := b.conn.AddMatchSignal(ownerOpts...); err != nil {
+		_ = b.conn.RemoveMatchSignal(verifyOpts...)
+		return nil, nil, fmt.Errorf("%w: subscribing to NameOwnerChanged: %v", errNoFingerprintHardware, err)
+	}
+
+	signals := make(chan *dbus.Signal, 32)
+	b.conn.Signal(signals)
+	cleanup := func() {
+		b.conn.RemoveSignal(signals)
+		_ = b.conn.RemoveMatchSignal(ownerOpts...)
+		_ = b.conn.RemoveMatchSignal(verifyOpts...)
+	}
+	return signals, cleanup, nil
+}
 
 type fingerprintVerifier struct {
 	username string
 	logf     func(string, ...any)
+	openBus  func() (fprintBus, error)
+	timeout  time.Duration
+	notify   bool
 }
 
 func newFingerprintVerifier(logf func(string, ...any)) (*fingerprintVerifier, error) {
@@ -42,22 +144,36 @@ func newFingerprintVerifier(logf func(string, ...any)) (*fingerprintVerifier, er
 	if err != nil {
 		return nil, err
 	}
-	fv := &fingerprintVerifier{username: u.Username, logf: logf}
+	return newFingerprintVerifierWithBus(u.Username, logf, openSystemFprintBus, true)
+}
 
-	// Prove at startup that a finger is enrolled, rather than discovering it
-	// during the first sign-in.
-	conn, err := dbus.SystemBus()
-	if err != nil {
-		return nil, fmt.Errorf("connecting to the system bus: %w", err)
+func newFingerprintVerifierWithBus(username string, logf func(string, ...any), openBus func() (fprintBus, error), sendNotify bool) (*fingerprintVerifier, error) {
+	if logf == nil {
+		logf = func(string, ...any) {}
 	}
-	devPath, err := defaultDevice(conn)
+	fv := &fingerprintVerifier{
+		username: username,
+		logf:     logf,
+		openBus:  openBus,
+		timeout:  fingerprintTimeout,
+		notify:   sendNotify,
+	}
+
+	bus, err := fv.openBus()
 	if err != nil {
 		return nil, err
 	}
-	dev := conn.Object(fprintService, devPath)
-	var fingers []string
-	if err := dev.Call(fprintDeviceIfc+".ListEnrolledFingers", 0, fv.username).Store(&fingers); err != nil {
-		return nil, fmt.Errorf("listing enrolled fingers: %w", err)
+	owner, err := bus.getNameOwner(fprintService)
+	if err != nil {
+		return nil, err
+	}
+	devPath, err := bus.defaultDevice(owner)
+	if err != nil {
+		return nil, err
+	}
+	fingers, err := bus.listEnrolledFingers(owner, devPath, fv.username)
+	if err != nil {
+		return nil, err
 	}
 	if len(fingers) == 0 {
 		return nil, fmt.Errorf("no fingerprints enrolled for %s (run fprintd-enroll)", fv.username)
@@ -66,80 +182,85 @@ func newFingerprintVerifier(logf func(string, ...any)) (*fingerprintVerifier, er
 	return fv, nil
 }
 
-func defaultDevice(conn *dbus.Conn) (dbus.ObjectPath, error) {
-	mgr := conn.Object(fprintService, fprintManager)
-	var devPath dbus.ObjectPath
-	if err := mgr.Call(fprintMgrIfc+".GetDefaultDevice", 0).Store(&devPath); err != nil {
-		return "", fmt.Errorf("%w: %v", errNoFingerprintHardware, err)
-	}
-	return devPath, nil
-}
-
-// verify runs one scan. It returns (true, nil) on a match, (false, nil) on a
-// genuine non-match, and an error only when the sensor could not be used.
+// verify performs one authenticated fprintd scan with pinned D-Bus sender checks.
 func (fv *fingerprintVerifier) verify(reason string) (bool, error) {
-	conn, err := dbus.SystemBus()
+	openFn := fv.openBus
+	if openFn == nil {
+		openFn = openSystemFprintBus
+	}
+	bus, err := openFn()
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", errNoFingerprintHardware, err)
 	}
 
-	devPath, err := defaultDevice(conn)
+	owner, err := bus.getNameOwner(fprintService)
 	if err != nil {
 		return false, err
 	}
-	dev := conn.Object(fprintService, devPath)
-
-	if call := dev.Call(fprintDeviceIfc+".Claim", 0, fv.username); call.Err != nil {
-		return false, fmt.Errorf("%w: claiming the sensor: %v", errNoFingerprintHardware, call.Err)
+	devPath, err := bus.defaultDevice(owner)
+	if err != nil {
+		return false, err
 	}
-	defer dev.Call(fprintDeviceIfc+".Release", 0)
 
-	// Subscribe before starting, so a fast scan cannot complete before we are
-	// listening and leave us waiting for a signal that already fired.
-	if err := conn.AddMatchSignal(
-		dbus.WithMatchObjectPath(devPath),
-		dbus.WithMatchInterface(fprintDeviceIfc),
-		dbus.WithMatchMember("VerifyStatus"),
-	); err != nil {
-		return false, fmt.Errorf("%w: subscribing to VerifyStatus: %v", errNoFingerprintHardware, err)
+	if err := bus.claim(owner, devPath, fv.username); err != nil {
+		return false, fmt.Errorf("%w: claiming the sensor: %v", errNoFingerprintHardware, err)
 	}
-	defer conn.RemoveMatchSignal(
-		dbus.WithMatchObjectPath(devPath),
-		dbus.WithMatchInterface(fprintDeviceIfc),
-		dbus.WithMatchMember("VerifyStatus"),
-	)
+	defer func() { _ = bus.release(owner, devPath) }()
 
-	signals := make(chan *dbus.Signal, 16)
-	conn.Signal(signals)
-	defer conn.RemoveSignal(signals)
-
-	if call := dev.Call(fprintDeviceIfc+".VerifyStart", 0, "any"); call.Err != nil {
-		return false, fmt.Errorf("%w: starting verification: %v", errNoFingerprintHardware, call.Err)
+	signals, cleanup, err := bus.subscribe(owner, devPath)
+	if err != nil {
+		return false, err
 	}
-	defer dev.Call(fprintDeviceIfc+".VerifyStop", 0)
+	defer cleanup()
 
-	notifyPrompt("Touch the fingerprint sensor", reason)
-	defer dismissPrompt()
-	fv.logf("waiting for fingerprint: %s", reason)
+	// Drain any queued signals received before VerifyStart begins.
+	drainSignals(signals)
 
-	deadline := time.After(fingerprintTimeout)
+	if err := bus.verifyStart(owner, devPath, "any"); err != nil {
+		return false, fmt.Errorf("%w: starting verification: %v", errNoFingerprintHardware, err)
+	}
+	defer func() { _ = bus.verifyStop(owner, devPath) }()
+
+	if fv.notify {
+		notifyPrompt("Touch the fingerprint sensor", reason)
+		defer dismissPrompt()
+	}
+	if fv.logf != nil {
+		fv.logf("waiting for fingerprint: %s", reason)
+	}
+
+	timeout := fv.timeout
+	if timeout <= 0 {
+		timeout = fingerprintTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	for {
 		select {
-		case <-deadline:
-			return false, fmt.Errorf("%w: no response from the sensor in %s",
-				errNoFingerprintHardware, fingerprintTimeout)
+		case <-timer.C:
+			return false, fmt.Errorf("%w: no response from the sensor in %s", errNoFingerprintHardware, timeout)
 
-		case sig := <-signals:
-			if sig == nil || sig.Name != fprintDeviceIfc+".VerifyStatus" || len(sig.Body) < 2 {
+		case sig, ok := <-signals:
+			if !ok {
+				return false, fmt.Errorf("%w: signal stream closed", errNoFingerprintHardware)
+			}
+			if sig == nil {
 				continue
 			}
-			result, _ := sig.Body[0].(string)
-			done, _ := sig.Body[1].(bool)
 
+			if isOwnerChangedSignal(sig, fprintService, owner) {
+				return false, fmt.Errorf("%w: fprintd owner changed mid-verification", errNoFingerprintHardware)
+			}
+
+			result, done, valid := parseVerifyStatusSignal(sig, owner, devPath)
+			if !valid {
+				continue
+			}
 			if !done {
-				// Retryable conditions: finger moved, scan too short. The
-				// sensor keeps reading, so keep waiting.
-				fv.logf("fingerprint retry: %s", result)
+				if fv.logf != nil {
+					fv.logf("fingerprint retry: %s", result)
+				}
 				continue
 			}
 			switch result {
@@ -154,4 +275,45 @@ func (fv *fingerprintVerifier) verify(reason string) (bool, error) {
 			}
 		}
 	}
+}
+
+func drainSignals(ch <-chan *dbus.Signal) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func isOwnerChangedSignal(sig *dbus.Signal, serviceName, expectedOwner string) bool {
+	if sig.Sender != dbusService || sig.Path != dbusPath || sig.Name != dbusIface+".NameOwnerChanged" {
+		return false
+	}
+	if len(sig.Body) != 3 {
+		return false
+	}
+	name, ok1 := sig.Body[0].(string)
+	oldOwner, ok2 := sig.Body[1].(string)
+	newOwner, ok3 := sig.Body[2].(string)
+	if !ok1 || !ok2 || !ok3 || name != serviceName {
+		return false
+	}
+	return oldOwner == expectedOwner && newOwner != expectedOwner
+}
+
+func parseVerifyStatusSignal(sig *dbus.Signal, expectedOwner string, expectedPath dbus.ObjectPath) (string, bool, bool) {
+	if sig.Sender != expectedOwner || sig.Path != expectedPath || sig.Name != fprintDeviceIfc+".VerifyStatus" {
+		return "", false, false
+	}
+	if len(sig.Body) != 2 {
+		return "", false, false
+	}
+	result, ok1 := sig.Body[0].(string)
+	done, ok2 := sig.Body[1].(bool)
+	if !ok1 || !ok2 || result == "" {
+		return "", false, false
+	}
+	return result, done, true
 }

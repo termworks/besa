@@ -1,0 +1,226 @@
+.TH SECY 1 2026-12-04 "secy" "User Commands"
+.SH NAME
+secy \- software FIDO2 authenticator and encrypted password/passkey manager for Linux
+.SH SYNOPSIS
+.B secy
+.BR password | passkey
+.I ACTION
+[\fIOPTION\fR]... [\fIARG\fR]
+.br
+.B secy serve
+[\fIOPTION\fR]...
+.br
+.B secy
+.BR tpm-selftest | version | help
+.SH DESCRIPTION
+.B secy
+is a software FIDO2 authenticator and symmetric local credential manager for
+passwords and passkeys.
+.B secy serve
+registers a virtual FIDO HID device with the kernel so browsers discover it like
+a hardware security key.
+.PP
+Passwords and passkeys are managed through two symmetric command groups
+(\fBsecy password\fR and \fBsecy passkey\fR) backed by separate AES-256-GCM
+encrypted vaults with shared locking, crash-safe transactions, backup/restore,
+and strict fail-closed fingerprint verification.
+.SH CREDENTIAL ACTIONS
+Both
+.B password
+and
+.B passkey
+expose the same actions and aliases:
+.TP
+.B init
+Create an empty encrypted vault with
+.BR \-\-unlock
+(\fBpassphrase\fR, \fBtpm\fR, or \fBtpm+passphrase\fR).
+.TP
+.B add
+Store an interactively entered password (\fBsecy password add NAME\fR) or import
+a full versioned JSON record (\fB\-\-input FILE\fR; \fB\-\fR reads stdin).
+For passkeys, \fBadd\fR imports the complete record including its P-256 private
+key; importing does not register a passkey with a website.
+Use \fB\-\-replace\fR to overwrite an existing record (including metadata).
+.TP
+.B list
+List non-secret metadata.
+\fB\-\-json\fR prints a JSON array (\fB[]\fR when empty) and never includes
+passwords or private keys.
+.TP
+.B get
+Retrieve a secret record for an unambiguous single match.
+\fBsecy password get NAME\fR writes exact password bytes without a trailing
+newline; \fB\-\-json\fR exports the full record envelope.
+\fBsecy passkey get SELECTOR\fR exports the complete passkey record including
+its private key.
+.TP
+.B delete
+Delete selected records after showing every affected entry.
+Requires \fB\-\-all\fR when a selector matches multiple records, and typed
+confirmation unless \fB\-\-yes\fR is set.
+.TP
+.B rekey
+Change unlock mode and/or rotate the master passphrase (including same-mode
+rekey).
+Stages and verifies all records, writes an encrypted recovery backup of all live
+components, and commits atomically via a recoverable journal.
+.TP
+.B backup
+Write one versioned mode-0600 encrypted backup bundle (\fB\-\-output FILE\fR)
+containing vault bytes and any required TPM blob.
+TPM-bound backups remain tied to this machine's TPM.
+.TP
+.B restore
+Validate kind and decryption of a backup bundle (\fB\-\-input FILE\fR) before
+restoring.
+Refuses existing destinations unless \fB\-\-replace\fR is passed (which backs up
+the existing destination first).
+.TP
+.B export
+Alias for \fBget \-\-json\fR.
+.TP
+.B import
+Alias for \fBadd \-\-input FILE\fR.
+.SH CREDENTIAL OPTIONS
+Options must precede positional arguments:
+.TP
+.BI \-\-vault " PATH"
+Vault file path.
+.TP
+.BI \-\-unlock " MODE"
+Unlock mode for \fBinit\fR: \fBpassphrase\fR, \fBtpm\fR, or \fBtpm+passphrase\fR.
+.TP
+.BI \-\-passphrase-fd " N"
+Read current vault or backup passphrase from file descriptor \fIN\fR.
+.TP
+.BI \-\-new-passphrase-fd " N"
+Read replacement passphrase for \fBrekey\fR from file descriptor \fIN\fR.
+.TP
+.BI \-\-input " FILE"
+Input JSON record (\fB\-\fR for stdin) or backup file.
+.TP
+.BI \-\-output " FILE"
+Output destination file (created mode 0600, refuses overwrites and symlinks).
+.TP
+.BI \-\-backup " PATH"
+Explicit path for the automatic recovery backup created by \fBrekey\fR or
+\fBrestore \-\-replace\fR.
+.TP
+.B \-\-json
+Structured JSON output (\fBlist\fR excludes secrets; \fBget\fR exports the full record).
+.TP
+.B \-\-replace
+Explicitly replace an existing record (\fBadd\fR) or vault (\fBrestore\fR).
+.TP
+.B \-\-yes
+Skip typed destructive confirmation (never skips biometric authentication).
+.TP
+.B \-\-all
+Permit \fBdelete\fR to remove multiple matching records.
+.TP
+.BI \-\-username " STR"
+Password account username (\fBpassword add\fR without \fB\-\-input\fR).
+.TP
+.BI \-\-url " STR"
+Password site URL (\fBpassword add\fR without \fB\-\-input\fR).
+.TP
+.BI \-\-password-fd " N"
+Read raw password line from file descriptor \fIN\fR (\fBpassword add\fR).
+.SH SERVE AND LEGACY OPTIONS
+Single-dash flags are supported on \fBsecy serve\fR and as backward-compatible
+root aliases:
+.TP
+.BI \-vault " PATH"
+Path to the encrypted passkey vault file.
+Default:
+.I $XDG_DATA_HOME/secy/vault.pkv
+or
+.IR ~/.local/share/secy/vault.pkv .
+.TP
+.BI \-unlock " MODE"
+Unlock mode used when creating a new vault.
+.TP
+.BI \-rekey " MODE"
+Legacy alias for \fBsecy passkey rekey MODE\fR.
+.TP
+.BI \-uv " METHOD"
+Daemon user verification: \fBfingerprint\fR (default) or \fBprompt\fR.
+.TP
+.B \-uv-strict
+Deny FIDO2 requests when the fingerprint sensor is unusable.
+.TP
+.BI \-consent " METHOD"
+Daemon consent mode: \fBprompt\fR (default) or \fBfingerprint\fR.
+.TP
+.BI \-uv-grace " DURATION"
+Reuse a recent fingerprint scan for repeat FIDO2 assertions from the same site (default 5s).
+.TP
+.B \-mlock
+Lock process memory so decrypted keys cannot be written to swap (default true).
+.TP
+.B \-list
+Legacy alias for \fBsecy passkey list\fR.
+.TP
+.BI \-forget " SELECTOR"
+Legacy alias for \fBsecy passkey delete SELECTOR\fR.
+.TP
+.BI \-passphrase-fd " N"
+Read the vault passphrase from file descriptor \fIN\fR.
+.TP
+.BI \-new-passphrase-fd " N"
+Read the new passphrase for \fB\-rekey\fR from file descriptor \fIN\fR.
+.TP
+.B \-tpm-selftest
+Legacy alias for \fBsecy tpm-selftest\fR.
+.TP
+.B \-auto-approve
+Approve FIDO2 requests without prompting (testing only; daemon scope only).
+.TP
+.B \-v
+Log every CTAPHID frame.
+.TP
+.B \-version
+Legacy alias for \fBsecy version\fR.
+.TP
+.B \-h
+Print usage help and exit.
+.SH FILES
+.TP
+.I $XDG_DATA_HOME/secy/vault.pkv
+Default passkey vault (and \fI.tpm\fR sibling when TPM-bound).
+.TP
+.I $XDG_DATA_HOME/secy/vault.pkv.passwords
+Default password vault (and \fI.tpm\fR sibling when TPM-bound).
+.TP
+.I /dev/uhid
+Kernel device used by \fBsecy serve\fR to register the virtual HID authenticator.
+.TP
+.I /dev/tpmrm0
+TPM 2.0 resource manager required for \fBtpm\fR and \fBtpm+passphrase\fR unlock.
+.TP
+.I ~/.local/bin/secy
+Default binary location referenced by \fBsecy.service\fR.
+.SH SECURITY BOUNDARY
+TPM wrapping binds vault encryption material to this machine's TPM.
+Fingerprint checks in \fBsecy\fR are software-enforced via \fBfprintd\fR over
+D-Bus with pinned owner verification, not cryptographic biometric attestation to
+the TPM.
+Same-user code with access to the files and TPM is outside the application
+boundary.
+Passkey private keys stored in \fBsecy\fR are software P-256 keys (allowing
+explicit full export/import).
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Runtime, authentication, crypto, or I/O failure.
+.TP
+.B 2
+CLI usage or flag parsing error.
+.SH SEE ALSO
+.BR systemd (1),
+.BR udev (7),
+.BR fprintd (1)

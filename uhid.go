@@ -82,8 +82,8 @@ func (d *uhidDevice) create(name string) error {
 	ev := make([]byte, uhidEventSize)
 	binary.LittleEndian.PutUint32(ev[0:], uhidCreate2)
 	copy(ev[offName:offName+127], name)
-	copy(ev[offPhys:offPhys+63], "llavero")
-	copy(ev[offUniq:offUniq+63], "llavero-0")
+	copy(ev[offPhys:offPhys+63], "secy")
+	copy(ev[offUniq:offUniq+63], "secy-0")
 	binary.LittleEndian.PutUint16(ev[offRDSize:], uint16(len(fidoReportDescriptor)))
 	binary.LittleEndian.PutUint16(ev[offBus:], busUSB)
 	binary.LittleEndian.PutUint32(ev[offVendor:], 0x1209)  // pid.codes, open-source VID

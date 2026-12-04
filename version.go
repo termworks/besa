@@ -83,8 +83,8 @@ func applyBuildInfo(version, commit, commitDate string, info *debug.BuildInfo) (
 	// go install from a module proxy has a version (often a pseudo-version)
 	// but no vcs.* settings. Pull commit and commit date out of the
 	// pseudo-version so those builds are not "none" / "unknown". Keep this
-	// fallback: once the module path is github.com/xe-nvdk/llavero,
-	// `go install github.com/xe-nvdk/llavero@<ref>` is exactly this case.
+	// fallback: once the module path is github.com/termworks/secy,
+	// `go install github.com/termworks/secy@<ref>` is exactly this case.
 	if pseudoCommit, pseudoDate, ok := parsePseudoVersion(version); ok {
 		if isDefault(commit, "none") {
 			commit = pseudoCommit
@@ -160,7 +160,7 @@ func isDigits(s string) bool {
 
 // versionLine is what -version prints and what the journal logs:
 //
-//	llavero v0.1.0 (230caa9, 2026-09-17)
+//	secy v0.1.0 (230caa9, 2026-09-17)
 func versionLine() string {
 	return formatVersion(version, commit, commitDate)
 }
@@ -180,5 +180,5 @@ func formatVersion(version, commit, commitDate string) string {
 	if commitDate == "" {
 		commitDate = "unknown"
 	}
-	return fmt.Sprintf("llavero %s (%s, %s)", version, commit, commitDate)
+	return fmt.Sprintf("secy %s (%s, %s)", version, commit, commitDate)
 }

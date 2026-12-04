@@ -1,6 +1,6 @@
 [Unit]
-Description=Llavero (virtual FIDO2 authenticator)
-Documentation=man:llavero(1)
+Description=Secy (virtual FIDO2 authenticator)
+Documentation=man:secy(1)
 # Bound to the graphical session because approval prompts need Wayland.
 # uwsm exports WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE into the user
 # manager, so omarchy-menu-select and notify-send work from here.
@@ -17,7 +17,7 @@ Type=simple
 # vault opens without any typing, so the fingerprint is the only thing standing
 # between a passing stranger at an unlocked laptop and your accounts.
 # Drop the flag if a wedged sensor ever locks you out and you need to work.
-ExecStart=%h/.local/bin/llavero -uv fingerprint -uv-strict -consent fingerprint
+ExecStart=%h/.local/bin/secy serve -uv fingerprint -uv-strict -consent fingerprint
 
 Restart=on-failure
 RestartSec=5

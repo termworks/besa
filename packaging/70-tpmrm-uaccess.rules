@@ -1,4 +1,4 @@
-# Let the active local user reach the TPM resource manager, which llavero uses
+# Let the active local user reach the TPM resource manager, which secy uses
 # to seal the vault key to this machine.
 #
 # Preferred over adding the user to the tss group: an ACL is evaluated by UID at

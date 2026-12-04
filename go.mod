@@ -1,4 +1,4 @@
-module github.com/xe-nvdk/llavero
+module github.com/termworks/secy
 
 go 1.27
 

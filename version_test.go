@@ -12,14 +12,14 @@ import (
 
 func TestFormatVersion(t *testing.T) {
 	got := formatVersion("v0.1.0", "230caa9", "2026-09-17")
-	want := "llavero v0.1.0 (230caa9, 2026-09-17)"
+	want := "secy v0.1.0 (230caa9, 2026-09-17)"
 	if got != want {
 		t.Fatalf("formatVersion = %q, want %q", got, want)
 	}
 	if got := formatVersion("0.1.0", "230caa9", "2026-09-17"); got != want {
 		t.Fatalf("missing v prefix: got %q, want %q", got, want)
 	}
-	if got := formatVersion("", "", ""); got != "llavero dev (none, unknown)" {
+	if got := formatVersion("", "", ""); got != "secy dev (none, unknown)" {
 		t.Fatalf("empty fields = %q, want the documented defaults", got)
 	}
 }
@@ -77,7 +77,7 @@ func TestApplyBuildInfoSaysDirtyOnce(t *testing.T) {
 		},
 	}
 	got := formatVersion(applyBuildInfo("dev", "none", "unknown", info))
-	want := "llavero v0.0.0-20260917121223-05aa67b1c2d3 (05aa67b-dirty, 2026-09-17)"
+	want := "secy v0.0.0-20260917121223-05aa67b1c2d3 (05aa67b-dirty, 2026-09-17)"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -151,7 +151,7 @@ func TestVersionFlagWithLdflags(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the binary; skipped with -short")
 	}
-	bin := filepath.Join(t.TempDir(), "llavero")
+	bin := filepath.Join(t.TempDir(), "secy")
 	ldflags := "-X main.version=v0.1.0 -X main.commit=230caa9 -X main.commitDate=2026-09-17"
 	// The toolchain running this test, not whatever "go" is first on PATH.
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
@@ -165,11 +165,11 @@ func TestVersionFlagWithLdflags(t *testing.T) {
 	cmd := exec.Command(bin, "-version")
 	out, err = cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("llavero -version: %v\n%s", err, out)
+		t.Fatalf("secy -version: %v\n%s", err, out)
 	}
 	got := strings.TrimSpace(string(out))
-	want := "llavero v0.1.0 (230caa9, 2026-09-17)"
+	want := "secy v0.1.0 (230caa9, 2026-09-17)"
 	if got != want {
-		t.Fatalf("llavero -version printed %q, want %q", got, want)
+		t.Fatalf("secy -version printed %q, want %q", got, want)
 	}
 }

@@ -46,12 +46,12 @@ func post(summary, body string, urgency byte, expire int32, replaces uint32) uin
 		"urgency": dbus.MakeVariant(urgency),
 		// Collapse repeats on daemons that honour a stack tag, which covers
 		// the case where a replaces-id is not enough.
-		"x-dunst-stack-tag": dbus.MakeVariant("llavero"),
+		"x-dunst-stack-tag": dbus.MakeVariant("secy"),
 	}
 	var id uint32
 	call := conn.Object(notifyService, notifyPath).Call(
 		notifyIface+".Notify", 0,
-		"Llavero", replaces, "", summary, body, []string{}, hints, expire,
+		"Secy", replaces, "", summary, body, []string{}, hints, expire,
 	)
 	if call.Err != nil {
 		return 0

@@ -12,9 +12,9 @@ func TestModulePathAllowsGoInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = "module github.com/xe-nvdk/llavero\n"
+	const want = "module github.com/termworks/secy\n"
 	if !strings.HasPrefix(string(data), want) {
-		t.Fatalf("go.mod must start with %q so go install github.com/xe-nvdk/llavero@latest resolves", strings.TrimSuffix(want, "\n"))
+		t.Fatalf("go.mod must start with %q so go install github.com/termworks/secy@latest resolves", strings.TrimSuffix(want, "\n"))
 	}
 }
 
@@ -29,10 +29,10 @@ func TestPackagingDocsCoverFlags(t *testing.T) {
 	}
 
 	files := map[string]func(body, name string) bool{
-		"packaging/llavero.1":                manCoversFlag,
-		"packaging/completions/llavero.bash": bashCoversFlag,
-		"packaging/completions/_llavero":     zshCoversFlag,
-		"packaging/completions/llavero.fish": fishCoversFlag,
+		"packaging/secy.1":                manCoversFlag,
+		"packaging/completions/secy.bash": bashCoversFlag,
+		"packaging/completions/_secy":     zshCoversFlag,
+		"packaging/completions/secy.fish": fishCoversFlag,
 	}
 	for path, covers := range files {
 		data, err := os.ReadFile(path)
@@ -40,20 +40,27 @@ func TestPackagingDocsCoverFlags(t *testing.T) {
 			t.Fatalf("%s: %v", path, err)
 		}
 		body := string(data)
-		for _, flag := range flags {
-			if !covers(body, flag) {
-				t.Errorf("%s: missing -%s", path, flag)
+		for _, fl := range flags {
+			if !covers(body, fl) {
+				t.Errorf("%s: missing -%s", path, fl)
+			}
+		}
+		for _, action := range append(credentialActionNames(), credentialAliasNames()...) {
+			if !strings.Contains(body, action) {
+				t.Errorf("%s: missing credential action %q", path, action)
+			}
+		}
+		for _, group := range []string{"password", "passkey", "serve"} {
+			if !strings.Contains(body, group) {
+				t.Errorf("%s: missing top-level command %q", path, group)
 			}
 		}
 	}
 }
 
-// The matchers below look for a whole flag token in each format, so that
-// -vault does not count as documenting -v, nor -uv-strict as -uv.
-
 var (
-	flagNoVar = regexp.MustCompile(`flag\.(?:Bool|String|Int|Duration)\("([a-z0-9-]+)"`)
-	flagVar   = regexp.MustCompile(`flag\.(?:Bool|String|Int|Duration)Var\([^,]+,\s*"([a-z0-9-]+)"`)
+	flagNoVar = regexp.MustCompile(`(?:flag|fs)\.(?:Bool|String|Int|Duration)\("([a-z0-9-]+)"`)
+	flagVar   = regexp.MustCompile(`(?:flag|fs)\.(?:Bool|String|Int|Duration)Var\([^,]+,\s*"([a-z0-9-]+)"`)
 )
 
 func flagsDeclaredIn(src string) []string {
@@ -72,13 +79,11 @@ func flagsDeclaredIn(src string) []string {
 	return out
 }
 
-// manCoversFlag wants an option entry: a .TP followed by .B or .BI \-name.
 func manCoversFlag(body, name string) bool {
 	re := regexp.MustCompile(`(?m)^\.TP\n\.BI? \\-` + regexp.QuoteMeta(name) + `(?:\s|$)`)
 	return re.MatchString(body)
 }
 
-// bashCoversFlag wants -name (or -name=value) as a word of the opts list.
 func bashCoversFlag(body, name string) bool {
 	m := regexp.MustCompile(`(?s)local opts="([^"]*)"`).FindStringSubmatch(body)
 	if m == nil {
@@ -92,12 +97,10 @@ func bashCoversFlag(body, name string) bool {
 	return false
 }
 
-// zshCoversFlag wants an _arguments spec starting '-name[ or '-name=.
 func zshCoversFlag(body, name string) bool {
 	return strings.Contains(body, "'-"+name+"[") || strings.Contains(body, "'-"+name+"=")
 }
 
-// fishCoversFlag wants `-o name` followed by whitespace or end of line.
 func fishCoversFlag(body, name string) bool {
 	re := regexp.MustCompile(`-o ` + regexp.QuoteMeta(name) + `(?:\s|$)`)
 	return re.MatchString(body)

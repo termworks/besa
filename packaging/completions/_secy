@@ -1,0 +1,104 @@
+#compdef secy
+
+# zsh completion for secy
+# Install as /usr/share/zsh/site-functions/_secy
+
+local -a modes uv consent top_cmds cred_actions
+modes=(passphrase tpm tpm+passphrase)
+uv=(fingerprint prompt)
+consent=(prompt fingerprint)
+top_cmds=(
+	'password:manage encrypted passwords'
+	'passkey:manage encrypted passkeys'
+	'serve:run the virtual FIDO2 authenticator daemon'
+	'tpm-selftest:seal and unseal a test secret, then exit'
+	'version:print version, commit hash and commit date'
+	'help:show usage help'
+)
+cred_actions=(
+	'init:create an empty encrypted vault'
+	'add:store or import a credential record'
+	'list:list non-secret metadata'
+	'get:retrieve or export a secret record'
+	'delete:delete selected records'
+	'rekey:change unlock mode or master passphrase'
+	'backup:write an encrypted backup bundle'
+	'restore:validate and restore an encrypted backup bundle'
+	'export:alias for get --json'
+	'import:alias for add --input'
+)
+
+if (( CURRENT == 2 )) && [[ ${words[2]} != -* ]]; then
+	_describe 'command' top_cmds
+	return
+fi
+
+case ${words[2]} in
+password|passkey)
+	if (( CURRENT == 3 )); then
+		_describe 'action' cred_actions
+		return
+	fi
+	local -a cred_args
+	cred_args=(
+		'--vault[path to the encrypted vault file]:vault file:_files'
+		'--unlock[unlock mode for init]:mode:($modes)'
+		'--passphrase-fd[read vault or backup passphrase from fd]:fd:(0)'
+		'--new-passphrase-fd[read new passphrase for rekey from fd]:fd:(0)'
+		'--input[input JSON record or backup file]:file:_files'
+		'--output[output destination file (mode 0600)]:file:_files'
+		'--backup[explicit path for automatic recovery backup]:file:_files'
+		'--json[structured JSON output]'
+		'--replace[explicitly overwrite existing record or destination vault]'
+		'--yes[skip typed destructive confirmation]'
+		'--all[allow delete selector to match multiple records]'
+		'--mlock=-[lock memory against swap (default true)]::bool:(true false)'
+		'--help[show action help]'
+	)
+	if [[ ${words[2]} == password && ${words[3]} == add ]]; then
+		cred_args+=(
+			'--username[account username]:username:'
+			'--url[site URL]:url:'
+			'--password-fd[read password bytes from fd]:fd:(0)'
+		)
+	fi
+	_arguments -S $cred_args '*:argument:'
+	return
+	;;
+serve)
+	shift words
+	(( CURRENT-- ))
+	_arguments -S \
+		'-vault[path to the encrypted vault file]:vault file:_files' \
+		'-unlock[unlock mode for a new vault]:mode:($modes)' \
+		'-uv[user verification method]:method:($uv)' \
+		'-uv-strict[deny when the fingerprint sensor is unusable]' \
+		'-consent[how to take consent]:method:($consent)' \
+		'-uv-grace[reuse a fingerprint scan for the same site]:duration:(0 5s 10s)' \
+		'-mlock=-[lock memory against swap (default true)]::bool:(true false)' \
+		'-auto-approve[approve every request without prompting (testing only)]' \
+		'-passphrase-fd[read the vault passphrase from this file descriptor]:fd:(0)' \
+		'-v[log every CTAPHID frame]' \
+		'-h[print flag defaults and exit]'
+	return
+	;;
+esac
+
+_arguments -S \
+	'-vault[path to the encrypted vault file]:vault file:_files' \
+	'-unlock[unlock mode for a new vault]:mode:($modes)' \
+	'-rekey[re-encrypt an existing vault, then exit]:mode:($modes)' \
+	'-uv[user verification method]:method:($uv)' \
+	'-uv-strict[deny when the fingerprint sensor is unusable]' \
+	'-consent[how to take consent]:method:($consent)' \
+	'-uv-grace[reuse a fingerprint scan for the same site]:duration:(0 5s 10s)' \
+	'-mlock=-[lock memory against swap (default true)]::bool:(true false)' \
+	'-list[list stored passkeys, then exit]' \
+	'-forget[delete passkeys by site or credential id prefix]:site or prefix:' \
+	'-auto-approve[approve every request without prompting (testing only)]' \
+	'-passphrase-fd[read the vault passphrase from this file descriptor]:fd:(0)' \
+	'-new-passphrase-fd[read the new passphrase for -rekey from this fd]:fd:(0)' \
+	'-tpm-selftest[seal and unseal a test secret, then exit]' \
+	'-v[log every CTAPHID frame]' \
+	'-version[print version, commit hash and commit date, then exit]' \
+	'-h[print flag defaults and exit]'
