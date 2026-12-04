@@ -28,10 +28,10 @@ func DefaultIdentityPath() string {
 	if env := strings.TrimSpace(os.Getenv("BESA_AGE_IDENTITY")); env != "" {
 		return env
 	}
-	dir := os.Getenv("XDG_CONFIG_HOME")
+	dir := os.Getenv("XDG_DATA_HOME")
 	if dir == "" {
 		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".config")
+		dir = filepath.Join(home, ".local", "share")
 	}
 	return filepath.Join(dir, "besa", "identity.txt")
 }

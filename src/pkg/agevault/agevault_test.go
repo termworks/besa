@@ -142,3 +142,22 @@ func TestPQMultiRecipientAndPolicySignedIdentities(t *testing.T) {
 		t.Fatalf("Decrypt via parsed file = (%q, %v)", dec, err)
 	}
 }
+
+func TestDefaultIdentityPath(t *testing.T) {
+	t.Setenv("BESA_AGE_IDENTITY", "/custom/id.txt")
+	if got := DefaultIdentityPath(); got != "/custom/id.txt" {
+		t.Fatalf("env override = %q", got)
+	}
+
+	t.Setenv("BESA_AGE_IDENTITY", "")
+	t.Setenv("XDG_DATA_HOME", "/tmp/xdg-data")
+	if got := DefaultIdentityPath(); got != "/tmp/xdg-data/besa/identity.txt" {
+		t.Fatalf("XDG_DATA_HOME = %q", got)
+	}
+
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("HOME", "/tmp/testhome")
+	if got := DefaultIdentityPath(); got != "/tmp/testhome/.local/share/besa/identity.txt" {
+		t.Fatalf("HOME fallback = %q", got)
+	}
+}
