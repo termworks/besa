@@ -64,9 +64,9 @@ var credentialActions = []credentialActionSpec{
 	},
 	{
 		Name:    "level",
-		Summary: "change an entry's security level (0, 1, 2, or 3)",
-		Usage:   "besa %s level [--vault PATH] [--passphrase-fd N] [--entry-passphrase-fd N] [--identity FILE] SELECTOR 0|1|2|3",
-		Notes:   "Transitions an entry between level 0 (TPM), level 1 (PolicySigned TPM + PAM), level 2 (PAM + entry passphrase), and level 3 (YubiKey-only PQ age).",
+		Summary: "change security level for one or more entries (0, 1, 2, or 3)",
+		Usage:   "besa %s level [--vault PATH] [--passphrase-fd N] [--entry-passphrase-fd N] [--identity FILE] [--recover] [--all] SELECTOR... 0|1|2|3",
+		Notes:   "Transitions entries between level 0 (TPM), level 1 (PolicySigned TPM + PAM), level 2 (PAM + passphrase + YubiKey recovery), and level 3 (YubiKey-only PQ age). Selectors support exact paths, folder prefixes (`devices/`), globs (`devices/*/bresilla`, `services/**/db`), or multiple paths in one atomic update.",
 	},
 	{
 		Name:    "recipients",
@@ -226,6 +226,7 @@ type credentialCmdOpts struct {
 	all           bool
 	mlock         bool
 	selector      string
+	selectors     []string
 	target        string
 	recipients    []string
 	identityPath  string
@@ -821,8 +822,11 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 	if replaceSet && action != "add" && action != "restore" && action != "generate" && action != "mv" && action != "cp" {
 		return opts, fmt.Errorf("--replace is not valid with `%s`", action)
 	}
-	if (yesSet || allSet) && action != "delete" {
-		return opts, errors.New("--yes and --all are only valid with `delete`")
+	if yesSet && action != "delete" {
+		return opts, errors.New("--yes is only valid with `delete`")
+	}
+	if allSet && action != "delete" && action != "level" {
+		return opts, errors.New("--all is only valid with `delete` and `level`")
 	}
 
 	if opts.passFD >= 0 && opts.newPassFD >= 0 && opts.passFD == opts.newPassFD {
@@ -906,11 +910,12 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		opts.selector = positionals[0]
 		opts.target = positionals[1]
 	case "level":
-		if len(positionals) != 2 {
-			return opts, fmt.Errorf("`besa %s level` requires SELECTOR and LEVEL (0, 1, 2, or 3)", kind)
+		if len(positionals) < 2 {
+			return opts, fmt.Errorf("`besa %s level` requires SELECTOR... and LEVEL (0, 1, 2, or 3)", kind)
 		}
+		opts.selectors = append([]string(nil), positionals[:len(positionals)-1]...)
 		opts.selector = positionals[0]
-		opts.target = positionals[1]
+		opts.target = positionals[len(positionals)-1]
 	case "recipients":
 		switch len(positionals) {
 		case 0:

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -746,11 +747,134 @@ func (s *credentialService) findRecords(kind vault.Kind, opts credentialCmdOpts)
 	}
 }
 
+func selectPasswordsForLevel(entries []vault.PasswordRecord, selectors []string) ([]vault.PasswordRecord, error) {
+	seen := make(map[string]bool)
+	var out []vault.PasswordRecord
+	for _, raw := range selectors {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, errors.New("selector must not be empty")
+		}
+		var matched []vault.PasswordRecord
+		switch {
+		case vault.HasGlob(trimmed):
+			for _, e := range entries {
+				ok, err := vault.MatchPathGlob(trimmed, e.Name)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					matched = append(matched, e)
+				}
+			}
+		case strings.HasSuffix(trimmed, "/"):
+			prefix, err := vault.NormalizePrefix(trimmed)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range entries {
+				if vault.PathMatchesPrefix(e.Name, prefix) {
+					matched = append(matched, e)
+				}
+			}
+		default:
+			norm, err := vault.NormalizePath(trimmed)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range entries {
+				if e.Name == norm {
+					matched = append(matched, e)
+				}
+			}
+			if len(matched) == 0 {
+				for _, e := range entries {
+					if vault.PathMatchesPrefix(e.Name, norm) {
+						matched = append(matched, e)
+					}
+				}
+			}
+		}
+		if len(matched) == 0 {
+			return nil, fmt.Errorf("no password matches %q", raw)
+		}
+		for _, m := range matched {
+			if !seen[m.Name] {
+				seen[m.Name] = true
+				out = append(out, m)
+			}
+		}
+	}
+	return out, nil
+}
+
+func selectPasskeysForLevel(creds []vault.StoredCredential, selectors []string, allowMulti bool, stderr io.Writer) ([]vault.StoredCredential, error) {
+	seen := make(map[string]bool)
+	var out []vault.StoredCredential
+	for _, raw := range selectors {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, errors.New("selector must not be empty")
+		}
+		var matched []vault.StoredCredential
+		multiOK := allowMulti || len(selectors) > 1
+		switch {
+		case vault.HasGlob(trimmed):
+			multiOK = true
+			for _, c := range creds {
+				ok, err := vault.MatchPathGlob(trimmed, vault.PasskeyDisplayPath(c))
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					matched = append(matched, c)
+				}
+			}
+		case strings.HasSuffix(trimmed, "/"):
+			multiOK = true
+			prefix, err := vault.NormalizePrefix(trimmed)
+			if err != nil {
+				return nil, err
+			}
+			for _, c := range creds {
+				if vault.PathMatchesPrefix(vault.PasskeyDisplayPath(c), prefix) {
+					matched = append(matched, c)
+				}
+			}
+		default:
+			matched = vault.MatchPasskeys(creds, trimmed)
+		}
+		if len(matched) == 0 {
+			return nil, fmt.Errorf("no passkey matches %q", raw)
+		}
+		if len(matched) > 1 && !multiOK {
+			fmt.Fprintf(stderr, "Selector %q matched %d passkeys:\n", ui.SanitizeTerminalText(raw), len(matched))
+			for _, c := range matched {
+				fmt.Fprintf(stderr, "  %s  %s\n", ui.SanitizeTerminalText(vault.PasskeyDisplayPath(c)), hex.EncodeToString(c.ID))
+			}
+			return nil, fmt.Errorf("ambiguous selector %q; specify a full credential ID, unique prefix, glob, or --all", raw)
+		}
+		for _, c := range matched {
+			idHex := hex.EncodeToString(c.ID)
+			if !seen[idHex] {
+				seen[idHex] = true
+				out = append(out, c)
+			}
+		}
+	}
+	return out, nil
+}
+
 func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOpts) error {
 	s.harden(opts.mlock)
 	targetLevel, err := vault.ParseSecurityLevel(opts.target)
 	if err != nil {
 		return err
+	}
+
+	selectors := opts.selectors
+	if len(selectors) == 0 && opts.selector != "" {
+		selectors = []string{opts.selector}
 	}
 
 	v, err := s.openExistingVaultWithOpts(kind, opts)
@@ -761,109 +885,210 @@ func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOp
 
 	switch kind {
 	case vault.KindPassword:
-		name, err := vault.NormalizePath(opts.selector)
+		entries, err := v.ListPasswords()
 		if err != nil {
 			return err
 		}
-		rec, err := v.GetPassword(name)
+		defer func() {
+			for i := range entries {
+				harden.Zero(entries[i].Password)
+			}
+		}()
+
+		matched, err := selectPasswordsForLevel(entries, selectors)
 		if err != nil {
 			return err
 		}
-		defer harden.Zero(rec.Password)
-		if rec.Level == targetLevel && !(opts.recover && targetLevel == vault.LevelTPMPAMPhrase) {
-			s.diagf("password %q is already at level %d", ui.SanitizeTerminalText(rec.Name), targetLevel)
+
+		var todo []vault.PasswordRecord
+		for _, rec := range matched {
+			if rec.Level == targetLevel && !(opts.recover && targetLevel == vault.LevelTPMPAMPhrase) {
+				if len(matched) == 1 {
+					s.diagf("password %q is already at level %d", ui.SanitizeTerminalText(rec.Name), targetLevel)
+					return nil
+				}
+				continue
+			}
+			todo = append(todo, rec)
+		}
+		if len(todo) == 0 {
+			s.diagf("all %d matched password(s) are already at level %d", len(matched), targetLevel)
 			return nil
 		}
-		if rec.Level >= vault.LevelTPMPAM || targetLevel >= vault.LevelTPMPAM {
-			if err := s.requireAuth(fmt.Sprintf("Change level of password %q (%d -> %d)", ui.SanitizeTerminalText(rec.Name), rec.Level, targetLevel)); err != nil {
+
+		needAuth := targetLevel >= vault.LevelTPMPAM
+		for _, rec := range todo {
+			if rec.Level >= vault.LevelTPMPAM {
+				needAuth = true
+				break
+			}
+		}
+		if needAuth {
+			reason := fmt.Sprintf("Change level of %d password(s) to level %d", len(todo), targetLevel)
+			if len(todo) == 1 {
+				reason = fmt.Sprintf("Change level of password %q (%d -> %d)", ui.SanitizeTerminalText(todo[0].Name), todo[0].Level, targetLevel)
+			}
+			if err := s.requireAuth(reason); err != nil {
 				return err
 			}
 		}
 
-		plain, ep, err := s.unsealPasswordByLevel(v, &rec, opts)
-		if len(ep) > 0 {
-			defer harden.Zero(ep)
-		}
-		if err != nil {
-			return err
-		}
-		defer harden.Zero(plain)
+		var (
+			cachedReadEP []byte
+			cachedNewEP  []byte
+		)
+		defer func() {
+			harden.Zero(cachedReadEP)
+			harden.Zero(cachedNewEP)
+		}()
 
-		updatedRec := rec
-		updatedRec.Level = targetLevel
-		epNew, err := s.sealPasswordByLevel(v, &updatedRec, plain, opts, nil)
-		if len(epNew) > 0 {
-			defer harden.Zero(epNew)
-		}
-		if err != nil {
-			return err
+		updates := make(map[string]vault.PasswordRecord, len(todo))
+		for _, rec := range todo {
+			var (
+				plain []byte
+				ep    []byte
+			)
+			if rec.Level == vault.LevelTPMPAMPhrase && !opts.recover && len(cachedReadEP) > 0 {
+				if p, uErr := vault.UnsealEntrySecret(vault.KindPassword, rec.Name, cachedReadEP, rec.LockedSecret); uErr == nil {
+					plain = p
+				}
+			}
+			if plain == nil {
+				plain, ep, err = s.unsealPasswordByLevel(v, &rec, opts)
+				if err != nil {
+					harden.Zero(ep)
+					return err
+				}
+				if len(ep) > 0 {
+					harden.Zero(cachedReadEP)
+					cachedReadEP = ep
+				}
+			}
+
+			updatedRec := rec
+			updatedRec.Level = targetLevel
+			epNew, sErr := s.sealPasswordByLevel(v, &updatedRec, plain, opts, cachedNewEP)
+			harden.Zero(plain)
+			if sErr != nil {
+				if len(epNew) > 0 && len(cachedNewEP) == 0 {
+					harden.Zero(epNew)
+				}
+				return sErr
+			}
+			if len(epNew) > 0 && len(cachedNewEP) == 0 {
+				cachedNewEP = epNew
+			}
+			updates[rec.Name] = updatedRec
 		}
 
-		if _, err := v.UpdatePassword(name, func(r *vault.PasswordRecord) error {
-			r.Level = updatedRec.Level
-			r.Password = updatedRec.Password
-			r.LockedSecret = updatedRec.LockedSecret
-			r.RecoverySecret = updatedRec.RecoverySecret
-			return nil
-		}); err != nil {
+		if err := v.UpdatePasswordsBatch(updates); err != nil {
 			return err
 		}
-		s.diagf("updated password %q level: %d -> %d", ui.SanitizeTerminalText(rec.Name), rec.Level, targetLevel)
+		for _, rec := range todo {
+			s.diagf("updated password %q level: %d -> %d", ui.SanitizeTerminalText(rec.Name), rec.Level, targetLevel)
+		}
 		return nil
 
 	case vault.KindPasskey:
-		matches := vault.MatchPasskeys(v.List(), opts.selector)
-		if len(matches) == 0 {
-			return fmt.Errorf("no passkey matches %q", opts.selector)
-		}
-		if len(matches) > 1 {
-			fmt.Fprintf(s.stderr, "Selector %q matched %d passkeys:\n", ui.SanitizeTerminalText(opts.selector), len(matches))
-			for _, c := range matches {
-				fmt.Fprintf(s.stderr, "  %s  %s\n", ui.SanitizeTerminalText(vault.PasskeyDisplayPath(c)), hex.EncodeToString(c.ID))
+		creds := v.List()
+		defer func() {
+			for i := range creds {
+				harden.Zero(creds[i].PrivateKey)
 			}
-			return fmt.Errorf("ambiguous selector %q; specify a full credential ID, unique prefix, or path", opts.selector)
+		}()
+
+		matched, err := selectPasskeysForLevel(creds, selectors, opts.all, s.stderr)
+		if err != nil {
+			return err
 		}
-		cred := matches[0]
-		defer harden.Zero(cred.PrivateKey)
-		if cred.Level == targetLevel && !(opts.recover && targetLevel == vault.LevelTPMPAMPhrase) {
-			s.diagf("passkey %s is already at level %d", ui.SanitizeTerminalText(vault.PasskeyDisplayPath(cred)), targetLevel)
+
+		var todo []vault.StoredCredential
+		for _, cred := range matched {
+			if cred.Level == targetLevel && !(opts.recover && targetLevel == vault.LevelTPMPAMPhrase) {
+				if len(matched) == 1 {
+					s.diagf("passkey %s is already at level %d", ui.SanitizeTerminalText(vault.PasskeyDisplayPath(cred)), targetLevel)
+					return nil
+				}
+				continue
+			}
+			todo = append(todo, cred)
+		}
+		if len(todo) == 0 {
+			s.diagf("all %d matched passkey(s) are already at level %d", len(matched), targetLevel)
 			return nil
 		}
-		if cred.Level >= vault.LevelTPMPAM || targetLevel >= vault.LevelTPMPAM {
-			if err := s.requireAuth(fmt.Sprintf("Change level of passkey %s (%d -> %d)", ui.SanitizeTerminalText(cred.RPID), cred.Level, targetLevel)); err != nil {
+
+		needAuth := targetLevel >= vault.LevelTPMPAM
+		for _, cred := range todo {
+			if cred.Level >= vault.LevelTPMPAM {
+				needAuth = true
+				break
+			}
+		}
+		if needAuth {
+			reason := fmt.Sprintf("Change level of %d passkey(s) to level %d", len(todo), targetLevel)
+			if len(todo) == 1 {
+				reason = fmt.Sprintf("Change level of passkey %s (%d -> %d)", ui.SanitizeTerminalText(todo[0].RPID), todo[0].Level, targetLevel)
+			}
+			if err := s.requireAuth(reason); err != nil {
 				return err
 			}
 		}
 
-		plainKey, ep, err := s.unsealPasskeyByLevel(v, &cred, opts)
-		if len(ep) > 0 {
-			defer harden.Zero(ep)
-		}
-		if err != nil {
-			return err
-		}
-		defer harden.Zero(plainKey)
+		var (
+			cachedReadEP []byte
+			cachedNewEP  []byte
+		)
+		defer func() {
+			harden.Zero(cachedReadEP)
+			harden.Zero(cachedNewEP)
+		}()
 
-		updatedCred := cred
-		updatedCred.Level = targetLevel
-		epNew, err := s.sealPasskeyByLevel(v, &updatedCred, plainKey, opts, nil)
-		if len(epNew) > 0 {
-			defer harden.Zero(epNew)
-		}
-		if err != nil {
-			return err
+		updates := make(map[string]vault.StoredCredential, len(todo))
+		for _, cred := range todo {
+			var (
+				plainKey []byte
+				ep       []byte
+			)
+			if cred.Level == vault.LevelTPMPAMPhrase && !opts.recover && len(cachedReadEP) > 0 {
+				if p, uErr := vault.UnsealEntrySecret(vault.KindPasskey, vault.PasskeyEntryIdentity(cred.ID), cachedReadEP, cred.LockedSecret); uErr == nil {
+					plainKey = p
+				}
+			}
+			if plainKey == nil {
+				plainKey, ep, err = s.unsealPasskeyByLevel(v, &cred, opts)
+				if err != nil {
+					harden.Zero(ep)
+					return err
+				}
+				if len(ep) > 0 {
+					harden.Zero(cachedReadEP)
+					cachedReadEP = ep
+				}
+			}
+
+			updatedCred := cred
+			updatedCred.Level = targetLevel
+			epNew, sErr := s.sealPasskeyByLevel(v, &updatedCred, plainKey, opts, cachedNewEP)
+			harden.Zero(plainKey)
+			if sErr != nil {
+				if len(epNew) > 0 && len(cachedNewEP) == 0 {
+					harden.Zero(epNew)
+				}
+				return sErr
+			}
+			if len(epNew) > 0 && len(cachedNewEP) == 0 {
+				cachedNewEP = epNew
+			}
+			updates[hex.EncodeToString(cred.ID)] = updatedCred
 		}
 
-		if _, err := v.UpdatePasskey(cred.ID, func(c *vault.StoredCredential) error {
-			c.Level = updatedCred.Level
-			c.PrivateKey = updatedCred.PrivateKey
-			c.LockedSecret = updatedCred.LockedSecret
-			c.RecoverySecret = updatedCred.RecoverySecret
-			return nil
-		}); err != nil {
+		if err := v.UpdatePasskeysBatch(updates); err != nil {
 			return err
 		}
-		s.diagf("updated passkey %s level: %d -> %d", ui.SanitizeTerminalText(vault.PasskeyDisplayPath(cred)), cred.Level, targetLevel)
+		for _, cred := range todo {
+			s.diagf("updated passkey %s level: %d -> %d", ui.SanitizeTerminalText(vault.PasskeyDisplayPath(cred)), cred.Level, targetLevel)
+		}
 		return nil
 
 	default:

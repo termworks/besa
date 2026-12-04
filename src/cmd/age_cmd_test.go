@@ -215,3 +215,93 @@ func TestAgeCLILevel2YubiKeyRecoveryAndReset(t *testing.T) {
 		t.Fatalf("get strict L2 = (%d, %q, %q)", code, out, stderr)
 	}
 }
+
+func TestAgeCLIBatchLevelGlobAndFolder(t *testing.T) {
+	restore := tpm.SetProvider(newFakeTPM(t))
+	defer restore()
+
+	ykID, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFile := filepath.Join(t.TempDir(), "identity.txt")
+	if err := os.WriteFile(idFile, []byte(ykID.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pwVault := filepath.Join(t.TempDir(), "vault.pkv.password")
+	h := newTestHarness(true)
+	if code, _, stderr := h.run("pw", "init", "--vault", pwVault, "--unlock", "age", "--label", "core", "--recipient", "yk="+ykID.Recipient().String()); code != 0 {
+		t.Fatalf("pw init: %s", stderr)
+	}
+
+	addEntry := func(level, name, secret string) {
+		h.fds[4] = secret + "\n"
+		args := []string{"pw", "add", "--vault", pwVault, "--level", level, "--password-fd", "4"}
+		if level == "2" {
+			h.fds[5] = "shared-l2-pass\n"
+			args = append(args, "--entry-passphrase-fd", "5")
+		}
+		args = append(args, name)
+		if code, _, stderr := h.run(args...); code != 0 {
+			t.Fatalf("add %s (L%s): %s", name, level, stderr)
+		}
+	}
+
+	addEntry("1", "devices/gate/bresilla", "gate-user")
+	addEntry("1", "devices/gate/root", "gate-root")
+	addEntry("1", "devices/hive/bresilla", "hive-user")
+	addEntry("1", "devices/hive/root", "hive-root")
+	addEntry("2", "services/gate/innernet/skynet0/db", "gate-db")
+	addEntry("2", "services/hive/innernet/skynet0/db", "hive-db")
+
+	// Glob matches only devices/*/bresilla and leaves devices/*/root at L1.
+	if code, _, stderr := h.run("pw", "level", "--vault", pwVault, "devices/*/bresilla", "0"); code != 0 {
+		t.Fatalf("glob level -> 0: %s", stderr)
+	}
+	if code, out, stderr := h.run("pw", "ls", "--vault", pwVault, "--flat"); code != 0 {
+		t.Fatalf("pw ls: %s", stderr)
+	} else {
+		for _, want := range []string{
+			"devices/gate/bresilla",
+			"devices/hive/bresilla",
+			"devices/gate/root",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %q in ls output:\n%s", want, out)
+			}
+		}
+	}
+	if code, out, stderr := h.run("pw", "ls", "--vault", pwVault); code != 0 || strings.Contains(out, "bresilla [L1]") || !strings.Contains(out, "root [L1]") {
+		t.Fatalf("expected bresilla at L0 and root at L1:\n%s\nerr=%s", out, stderr)
+	}
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "devices/gate/bresilla"); code != 0 || out != "gate-user" {
+		t.Fatalf("get moved L0 = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// Recursive ** glob with --recover moves both nested db entries L2 -> L1 in one shot.
+	if code, _, stderr := h.run("pw", "level", "--vault", pwVault, "--recover", "--identity", idFile, "services/**/db", "1"); code != 0 {
+		t.Fatalf("recursive glob level --recover: %s", stderr)
+	}
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "services/hive/innernet/skynet0/db"); code != 0 || out != "hive-db" {
+		t.Fatalf("get moved L1 db = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// Folder prefix moves all entries under devices/ to L2 with a single passphrase fd.
+	h.fds[5] = "batch-l2-pass\n"
+	if code, _, stderr := h.run("pw", "level", "--vault", pwVault, "--entry-passphrase-fd", "5", "devices/", "2"); code != 0 {
+		t.Fatalf("folder level -> 2: %s", stderr)
+	}
+	h.fds[5] = "batch-l2-pass\n"
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "--entry-passphrase-fd", "5", "devices/hive/root"); code != 0 || out != "hive-root" {
+		t.Fatalf("get folder-moved L2 = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// Multiple explicit selectors move back to L0 using --recover.
+	if code, _, stderr := h.run("pw", "level", "--vault", pwVault, "--recover", "--identity", idFile, "devices/gate/bresilla", "devices/hive/bresilla", "0"); code != 0 {
+		t.Fatalf("multi-selector level -> 0: %s", stderr)
+	}
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "devices/hive/bresilla"); code != 0 || out != "hive-user" {
+		t.Fatalf("get multi-selector L0 = (%d, %q, %q)", code, out, stderr)
+	}
+}

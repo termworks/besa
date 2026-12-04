@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"path"
 	"strings"
 )
 
@@ -52,6 +53,56 @@ func PathMatchesPrefix(name, prefix string) bool {
 		return true
 	}
 	return name == prefix || strings.HasPrefix(name, prefix+"/")
+}
+
+// HasGlob reports whether s contains glob wildcard characters.
+func HasGlob(s string) bool {
+	return strings.ContainsAny(s, "*?[")
+}
+
+// MatchPathGlob matches a slash-separated path against a glob pattern supporting *, ?, [...], and **.
+func MatchPathGlob(pattern, name string) (bool, error) {
+	pat := strings.Trim(strings.TrimSpace(pattern), "/")
+	if pat == "" {
+		return false, errors.New("glob pattern must not be empty")
+	}
+	pSegs := strings.Split(pat, "/")
+	for _, s := range pSegs {
+		if s != "**" {
+			if _, err := path.Match(s, ""); err != nil {
+				return false, fmt.Errorf("invalid glob pattern %q: %w", pattern, err)
+			}
+		}
+	}
+	nSegs := strings.Split(strings.Trim(name, "/"), "/")
+	return matchSegments(pSegs, nSegs), nil
+}
+
+func matchSegments(pat, name []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			pat = pat[1:]
+			if len(pat) == 0 {
+				return true
+			}
+			for i := 0; i <= len(name); i++ {
+				if matchSegments(pat, name[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(name) == 0 {
+			return false
+		}
+		ok, err := path.Match(pat[0], name[0])
+		if err != nil || !ok {
+			return false
+		}
+		pat = pat[1:]
+		name = name[1:]
+	}
+	return len(name) == 0
 }
 
 // FirstLine returns the first line of body without trailing CR or LF.

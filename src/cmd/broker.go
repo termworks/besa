@@ -37,6 +37,7 @@ type brokerRequest struct {
 	Kind          string   `json:"kind"`
 	Action        string   `json:"action"`
 	Selector      string   `json:"selector,omitempty"`
+	Selectors     []string `json:"selectors,omitempty"`
 	Target        string   `json:"target,omitempty"`
 	Unlock        string   `json:"unlock,omitempty"`
 	Level         uint8    `json:"level,omitempty"`
@@ -409,6 +410,7 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 		all:           req.All,
 		mlock:         false,
 		selector:      req.Selector,
+		selectors:     req.Selectors,
 		target:        req.Target,
 		recipients:    req.Recipients,
 		identityBytes: req.IdentityBytes,
@@ -619,6 +621,7 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		Kind:       string(kind),
 		Action:     action,
 		Selector:   opts.selector,
+		Selectors:  opts.selectors,
 		Target:     opts.target,
 		Unlock:     opts.unlock,
 		Level:      opts.level,

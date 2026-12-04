@@ -39,7 +39,7 @@ besa pw ls [work/]                                    # tree view (--table / --j
 besa pw get work/aws/prod                             # line 1 only (-c to clip, -f username)
 besa pw show work/aws/prod                            # full multi-line document
 besa pw mv work/aws archive/aws                       # move entry or folder
-besa pw level api/openai 2                            # change entry level (0, 1, 2, or 3)
+besa pw level api/openai 2                            # change entry level (supports globs & folders, e.g. 'devices/*/bresilla' 0)
 
 # Passkeys (natural <site>/<account> tree, optional groups via `mv`)
 besa pk ls
