@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.0] - 2026-12-04
+
+### <!-- 0 -->⛰️  Features
+
+- Rename to besa and add PQ age TPM vaults
+
 ## [0.2.2] - 2026-12-04
 
 ### <!-- 0 -->⛰️  Features
