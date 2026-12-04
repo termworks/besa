@@ -18,47 +18,53 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/termworks/secy/src/pkg/auth"
-	"github.com/termworks/secy/src/pkg/harden"
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/auth"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 const (
-	defaultBrokerSocket   = "/run/secy/secy.sock"
+	defaultBrokerSocket   = "/run/besa/besa.sock"
 	brokerProtocolVersion = 1
 	maxBrokerMsgBytes     = 40 << 20
 	brokerIOTimeout       = 90 * time.Second
 )
 
 type brokerRequest struct {
-	Version    int    `json:"version"`
-	Kind       string `json:"kind"`
-	Action     string `json:"action"`
-	Selector   string `json:"selector,omitempty"`
-	Target     string `json:"target,omitempty"`
-	Unlock     string `json:"unlock,omitempty"`
-	Level      uint8  `json:"level,omitempty"`
-	LevelSet   bool   `json:"level_set,omitempty"`
-	Username   string `json:"username,omitempty"`
-	URL        string `json:"url,omitempty"`
-	Field      string `json:"field,omitempty"`
-	JSONOut    bool   `json:"json,omitempty"`
-	Table      bool   `json:"table,omitempty"`
-	Full       bool   `json:"full,omitempty"`
-	Only       bool   `json:"only,omitempty"`
-	Multiline  bool   `json:"multiline,omitempty"`
-	NoSymbols  bool   `json:"no_symbols,omitempty"`
-	GenLength  int    `json:"gen_length,omitempty"`
-	Replace    bool   `json:"replace,omitempty"`
-	Yes        bool   `json:"yes,omitempty"`
-	All        bool   `json:"all,omitempty"`
-	Passphrase []byte `json:"passphrase,omitempty"`
-	NewPass    []byte `json:"new_passphrase,omitempty"`
-	EntryPass  []byte `json:"entry_passphrase,omitempty"`
-	Password   []byte `json:"password,omitempty"`
-	InputBytes []byte `json:"input_bytes,omitempty"`
-	WantBackup bool   `json:"want_backup,omitempty"`
+	Version       int      `json:"version"`
+	Kind          string   `json:"kind"`
+	Action        string   `json:"action"`
+	Selector      string   `json:"selector,omitempty"`
+	Target        string   `json:"target,omitempty"`
+	Unlock        string   `json:"unlock,omitempty"`
+	Level         uint8    `json:"level,omitempty"`
+	LevelSet      bool     `json:"level_set,omitempty"`
+	Username      string   `json:"username,omitempty"`
+	URL           string   `json:"url,omitempty"`
+	Field         string   `json:"field,omitempty"`
+	JSONOut       bool     `json:"json,omitempty"`
+	Table         bool     `json:"table,omitempty"`
+	Full          bool     `json:"full,omitempty"`
+	Only          bool     `json:"only,omitempty"`
+	Multiline     bool     `json:"multiline,omitempty"`
+	NoSymbols     bool     `json:"no_symbols,omitempty"`
+	GenLength     int      `json:"gen_length,omitempty"`
+	Replace       bool     `json:"replace,omitempty"`
+	Yes           bool     `json:"yes,omitempty"`
+	All           bool     `json:"all,omitempty"`
+	Passphrase    []byte   `json:"passphrase,omitempty"`
+	NewPass       []byte   `json:"new_passphrase,omitempty"`
+	EntryPass     []byte   `json:"entry_passphrase,omitempty"`
+	Password      []byte   `json:"password,omitempty"`
+	InputBytes    []byte   `json:"input_bytes,omitempty"`
+	IdentityBytes []byte   `json:"identity_bytes,omitempty"`
+	Recipients    []string `json:"recipients,omitempty"`
+	PCRs          []string `json:"pcrs,omitempty"`
+	Role          string   `json:"role,omitempty"`
+	Label         string   `json:"label,omitempty"`
+	NoTPM         bool     `json:"no_tpm,omitempty"`
+	WantBackup    bool     `json:"want_backup,omitempty"`
 }
 
 func (r *brokerRequest) zeroSecrets() {
@@ -67,6 +73,7 @@ func (r *brokerRequest) zeroSecrets() {
 	harden.Zero(r.EntryPass)
 	harden.Zero(r.Password)
 	harden.Zero(r.InputBytes)
+	harden.Zero(r.IdentityBytes)
 }
 
 type brokerResponse struct {
@@ -307,7 +314,15 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 	}
 
 	if req.Action == "entry-info" {
-		v, oErr := vault.OpenTyped(vaultPath, kind, req.Passphrase)
+		var (
+			v    *vault.Vault
+			oErr error
+		)
+		if m, hErr := vault.ReadHeader(vaultPath); hErr == nil && m == vault.ModeAge {
+			v, oErr = vault.OpenAge(vaultPath, kind, nil)
+		} else {
+			v, oErr = vault.OpenTyped(vaultPath, kind, req.Passphrase)
+		}
 		if oErr != nil {
 			return brokerResponse{Version: brokerProtocolVersion, Error: oErr.Error()}
 		}
@@ -368,30 +383,36 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 	}
 
 	opts := credentialCmdOpts{
-		vaultPath:   vaultPath,
-		unlock:      req.Unlock,
-		level:       req.Level,
-		levelSet:    req.LevelSet,
-		passFD:      -1,
-		newPassFD:   -1,
-		entryPassFD: -1,
-		passwordFD:  -1,
-		username:    req.Username,
-		url:         req.URL,
-		field:       req.Field,
-		jsonOut:     req.JSONOut,
-		table:       req.Table,
-		full:        req.Full,
-		only:        req.Only,
-		multiline:   req.Multiline,
-		noSymbols:   req.NoSymbols,
-		genLength:   req.GenLength,
-		replace:     req.Replace,
-		yes:         req.Yes,
-		all:         req.All,
-		mlock:       false,
-		selector:    req.Selector,
-		target:      req.Target,
+		vaultPath:     vaultPath,
+		unlock:        req.Unlock,
+		level:         req.Level,
+		levelSet:      req.LevelSet,
+		passFD:        -1,
+		newPassFD:     -1,
+		entryPassFD:   -1,
+		passwordFD:    -1,
+		username:      req.Username,
+		url:           req.URL,
+		field:         req.Field,
+		jsonOut:       req.JSONOut,
+		table:         req.Table,
+		full:          req.Full,
+		only:          req.Only,
+		multiline:     req.Multiline,
+		noSymbols:     req.NoSymbols,
+		genLength:     req.GenLength,
+		replace:       req.Replace,
+		yes:           req.Yes,
+		all:           req.All,
+		mlock:         false,
+		selector:      req.Selector,
+		target:        req.Target,
+		recipients:    req.Recipients,
+		identityBytes: req.IdentityBytes,
+		pcrs:          req.PCRs,
+		role:          req.Role,
+		label:         req.Label,
+		noTPM:         req.NoTPM,
 	}
 	if opts.genLength == 0 {
 		opts.genLength = 24
@@ -440,6 +461,12 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 		opErr = svc.findRecords(kind, opts)
 	case "level":
 		opErr = svc.setRecordLevel(kind, opts)
+	case "recipients":
+		opErr = svc.manageRecipients(kind, opts)
+	case "enroll":
+		opErr = svc.enrollMachine(kind, opts)
+	case "merge":
+		opErr = svc.mergeVault(kind, opts)
 	case "delete":
 		if !opts.yes {
 			opErr = errors.New("broker delete requires client confirmation")
@@ -541,7 +568,7 @@ func brokerCall(socketPath string, req brokerRequest) (*brokerResponse, error) {
 	req.Version = brokerProtocolVersion
 	conn, err := net.DialTimeout("unix", socketPath, 5*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("connecting to secy broker at %s: %w", socketPath, err)
+		return nil, fmt.Errorf("connecting to besa broker at %s: %w", socketPath, err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(brokerIOTimeout))
@@ -604,9 +631,22 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		Replace:    opts.replace,
 		Yes:        opts.yes,
 		All:        opts.all,
+		Recipients: opts.recipients,
+		PCRs:       opts.pcrs,
+		Role:       opts.role,
+		Label:      opts.label,
+		NoTPM:      opts.noTPM,
 		WantBackup: opts.backupPath != "",
 	}
 	defer req.zeroSecrets()
+
+	if opts.identityPath != "" {
+		rawID, err := os.ReadFile(opts.identityPath)
+		if err != nil {
+			return fmt.Errorf("reading identity file %q: %w", opts.identityPath, err)
+		}
+		req.IdentityBytes = rawID
+	}
 
 	if opts.inputPath != "" {
 		maxBytes := int64(vault.MaxRecordFileBytes)
@@ -669,7 +709,7 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 			return fmt.Errorf("invalid broker vault-info response: %w", err)
 		}
 		if !info.Exists {
-			return fmt.Errorf("%s vault does not exist on broker (run `secy %s init` first)", kind, kind)
+			return fmt.Errorf("%s vault does not exist on broker (run `besa %s init` first)", kind, kind)
 		}
 		mode, err := vault.ParseUnlockMode(info.Mode)
 		if err != nil {
@@ -723,6 +763,9 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 			}
 		}
 		if action == "mv" || action == "cp" || action == "level" {
+			mayNeedPAM = true
+		}
+		if action == "recipients" && opts.selector != "" && opts.selector != "list" && opts.selector != "ls" {
 			mayNeedPAM = true
 		}
 	}
@@ -870,7 +913,7 @@ func runBrokerEditPassword(svc *credentialService, socketPath string, opts crede
 		return fmt.Errorf("invalid broker vault-info response: %w", err)
 	}
 	if !vInfo.Exists {
-		return errors.New("password vault does not exist on broker (run `secy password init` first)")
+		return errors.New("password vault does not exist on broker (run `besa password init` first)")
 	}
 	mode, err := vault.ParseUnlockMode(vInfo.Mode)
 	if err != nil {

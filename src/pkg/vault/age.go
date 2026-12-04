@@ -1,0 +1,761 @@
+package vault
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"filippo.io/age"
+
+	"github.com/termworks/besa/src/pkg/agevault"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/tpm"
+)
+
+// AgeCreateOptions configures creation of a multi-recipient PQ age vault.
+type AgeCreateOptions struct {
+	ExtraRecipients []RecipientRecord
+	PCRs            []int
+	HostLabel       string
+	SkipTPM         bool
+}
+
+// CreateAge creates a new multi-recipient post-quantum age vault at path.
+func CreateAge(path string, kind Kind, opts AgeCreateOptions) (*Vault, error) {
+	canonical, err := CanonicalPath(path)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := AcquireLock(canonical)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	if err := RecoverTx(canonical); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(canonical); err == nil {
+		return nil, fmt.Errorf("vault already exists at %s", canonical)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	dir := filepath.Dir(canonical)
+	now := time.Now().UTC()
+	var (
+		recs []RecipientRecord
+		ids  []age.Identity
+	)
+
+	if !opts.SkipTPM {
+		if err := tpm.Available(); err != nil {
+			return nil, err
+		}
+		l0, l1, err := agevault.EnsureMachineIdentities(dir, opts.HostLabel, opts.PCRs)
+		if err != nil {
+			return nil, err
+		}
+		l0ID, err := l0.Unseal(tpm.UnsealAuth{})
+		if err != nil {
+			return nil, fmt.Errorf("unsealing local TPM age identity: %w", err)
+		}
+		ids = append(ids, l0ID)
+		recs = append(recs,
+			RecipientRecord{Label: l0.Label, Role: agevault.RoleTPML0, Recipient: l0.Recipient, PCRs: l0.PCRs, AddedAt: now},
+			RecipientRecord{Label: l1.Label, Role: agevault.RoleTPML1, Recipient: l1.Recipient, PCRs: l1.PCRs, AddedAt: now},
+		)
+	}
+
+	for _, er := range opts.ExtraRecipients {
+		if _, _, err := agevault.ParseRecipient(er.Recipient); err != nil {
+			return nil, err
+		}
+		if er.Role == "" {
+			er.Role = agevault.RoleYubiKey
+		}
+		if er.Label == "" {
+			er.Label = er.Role
+		}
+		if er.AddedAt.IsZero() {
+			er.AddedAt = now
+		}
+		recs = append(recs, er)
+	}
+
+	v := &Vault{
+		path:   canonical,
+		kind:   kind,
+		mode:   ModeAge,
+		ageIDs: ids,
+		ageDir: dir,
+	}
+	if kind == KindPassword {
+		v.passwords = passwordVaultContents{
+			Purpose:    passwordVaultPurpose,
+			Recipients: recs,
+			Entries:    []PasswordRecord{},
+		}
+	} else {
+		v.contents = vaultContents{
+			Recipients:  recs,
+			Credentials: []StoredCredential{},
+		}
+	}
+
+	if len(v.outerRecipientStringsLocked()) == 0 {
+		return nil, errors.New("age vault requires at least one outer recipient (TPM or --recipient)")
+	}
+	plain, err := v.marshalPayloadLocked()
+	if err != nil {
+		return nil, err
+	}
+	defer harden.Zero(plain)
+
+	out, err := agevault.Encrypt(plain, v.outerRecipientStringsLocked())
+	if err != nil {
+		return nil, err
+	}
+	if err := CommitPair(canonical, out, nil); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// OpenAge opens an existing ModeAge vault using local TPM L0 identity and/or extra identities.
+func OpenAge(path string, kind Kind, extraIDs []age.Identity) (*Vault, error) {
+	canonical, err := CanonicalPath(path)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := AcquireLock(canonical)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	if err := RecoverTx(canonical); err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(canonical)
+	if err != nil {
+		return nil, err
+	}
+	if !agevault.IsAgeFile(raw) {
+		return nil, errors.New("not an age-encrypted vault")
+	}
+
+	dir := filepath.Dir(canonical)
+	ids := collectOuterIdentities(dir, extraIDs)
+	if len(ids) == 0 {
+		return nil, errors.New("no age identities available (enroll this machine with `enroll` or pass --identity)")
+	}
+	plain, err := agevault.Decrypt(raw, ids...)
+	if err != nil {
+		return nil, fmt.Errorf("unlocking age vault (enroll this PC with `enroll` or pass --identity): %w", err)
+	}
+	defer harden.Zero(plain)
+
+	vc, pc, err := decodeTypedPayload(plain, kind)
+	if err != nil {
+		return nil, err
+	}
+	return &Vault{
+		path:      canonical,
+		kind:      kind,
+		mode:      ModeAge,
+		ageIDs:    ids,
+		ageDir:    dir,
+		contents:  vc,
+		passwords: pc,
+	}, nil
+}
+
+func collectOuterIdentities(dir string, extraIDs []age.Identity) []age.Identity {
+	var ids []age.Identity
+	l0Path := agevault.MachineIdentityPath(dir, agevault.RoleTPML0)
+	if sealed, err := agevault.LoadSealedIdentity(l0Path); err == nil {
+		if id, uErr := sealed.Unseal(tpm.UnsealAuth{}); uErr == nil {
+			ids = append(ids, id)
+		}
+	}
+	ids = append(ids, extraIDs...)
+	return ids
+}
+
+func (v *Vault) refreshAgeFromDiskLocked(raw []byte) error {
+	if v.mode != ModeAge {
+		return ErrVaultRekeyed
+	}
+	if len(v.ageIDs) == 0 {
+		v.ageIDs = collectOuterIdentities(v.ageDir, nil)
+	}
+	if len(v.ageIDs) == 0 {
+		return ErrVaultRekeyed
+	}
+	plain, err := agevault.Decrypt(raw, v.ageIDs...)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrVaultRekeyed, err)
+	}
+	defer harden.Zero(plain)
+
+	vc, pc, err := decodeTypedPayload(plain, v.kind)
+	if err != nil {
+		return err
+	}
+	v.contents = vc
+	v.passwords = pc
+	return nil
+}
+
+func (v *Vault) recipientsSliceLocked() []RecipientRecord {
+	if v.kind == KindPassword {
+		return v.passwords.Recipients
+	}
+	return v.contents.Recipients
+}
+
+func (v *Vault) setRecipientsSliceLocked(recs []RecipientRecord) {
+	if v.kind == KindPassword {
+		v.passwords.Recipients = recs
+	} else {
+		v.contents.Recipients = recs
+	}
+}
+
+func (v *Vault) outerRecipientStringsLocked() []string {
+	var out []string
+	for _, r := range v.recipientsSliceLocked() {
+		if r.Role == agevault.RoleTPML0 || r.Role == agevault.RoleYubiKey || r.Role == agevault.RoleRecovery {
+			out = append(out, r.Recipient)
+		}
+	}
+	return out
+}
+
+func (v *Vault) level1RecipientStringsLocked() []string {
+	var out []string
+	for _, r := range v.recipientsSliceLocked() {
+		if r.Role == agevault.RoleTPML1 || r.Role == agevault.RoleYubiKey || r.Role == agevault.RoleRecovery {
+			out = append(out, r.Recipient)
+		}
+	}
+	return out
+}
+
+func (v *Vault) level3RecipientStringsLocked() []string {
+	var out []string
+	for _, r := range v.recipientsSliceLocked() {
+		if r.Role == agevault.RoleYubiKey {
+			out = append(out, r.Recipient)
+		}
+	}
+	return out
+}
+
+// Recipients returns a copy of all age recipients configured on this vault.
+func (v *Vault) Recipients() ([]RecipientRecord, error) {
+	var out []RecipientRecord
+	err := v.WithExclusiveTx(func() error {
+		recs := v.recipientsSliceLocked()
+		out = make([]RecipientRecord, len(recs))
+		copy(out, recs)
+		return nil
+	})
+	return out, err
+}
+
+func (v *Vault) sealLevel1Locked(plain []byte) ([]byte, error) {
+	recs := v.level1RecipientStringsLocked()
+	if len(recs) == 0 {
+		return nil, errors.New("no level-1 (PolicySigned TPM or YubiKey) recipients configured on vault")
+	}
+	return agevault.Encrypt(plain, recs)
+}
+
+func (v *Vault) unsealLevel1Locked(locked []byte, extraIDs []age.Identity) ([]byte, error) {
+	var ids []age.Identity
+	l1Path := agevault.MachineIdentityPath(v.ageDir, agevault.RoleTPML1)
+	if sealed, err := agevault.LoadSealedIdentity(l1Path); err == nil {
+		if signer, sErr := agevault.LoadPolkitSigner(v.ageDir); sErr == nil {
+			if id, uErr := sealed.Unseal(tpm.UnsealAuth{Signer: signer}); uErr == nil {
+				ids = append(ids, id)
+			}
+		}
+	}
+	ids = append(ids, extraIDs...)
+	ids = append(ids, v.ageIDs...)
+	if len(ids) == 0 {
+		return nil, errors.New("level-1 secret requires PolicySigned TPM unseal or YubiKey identity")
+	}
+	return agevault.Decrypt(locked, ids...)
+}
+
+func (v *Vault) sealLevel3Locked(plain []byte) ([]byte, error) {
+	recs := v.level3RecipientStringsLocked()
+	if len(recs) == 0 {
+		return nil, errors.New("level-3 (YubiKey-only) entries require at least one yubikey recipient (add via `recipients add`)")
+	}
+	return agevault.Encrypt(plain, recs)
+}
+
+func (v *Vault) unsealLevel3Locked(locked []byte, extraIDs []age.Identity) ([]byte, error) {
+	var ids []age.Identity
+	ids = append(ids, extraIDs...)
+	if len(ids) == 0 {
+		return nil, errors.New("level-3 secret requires your YubiKey identity (pass --identity or set BESA_AGE_IDENTITY)")
+	}
+	return agevault.Decrypt(locked, ids...)
+}
+
+// SealLevel1Secret encrypts a level-1 entry secret to L1 PolicySigned TPM + YubiKey recipients.
+func (v *Vault) SealLevel1Secret(plain []byte) ([]byte, error) {
+	var out []byte
+	err := v.WithExclusiveTx(func() error {
+		if v.mode != ModeAge {
+			return errors.New("byte-level level-1 encryption requires an age vault")
+		}
+		var sErr error
+		out, sErr = v.sealLevel1Locked(plain)
+		return sErr
+	})
+	return out, err
+}
+
+// UnsealLevel1Secret decrypts a level-1 LockedSecret using PolicySigned TPM (or YubiKey fallback).
+func (v *Vault) UnsealLevel1Secret(locked []byte, extraIDs []age.Identity) ([]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.unsealLevel1Locked(locked, extraIDs)
+}
+
+// SealLevel3Secret encrypts a level-3 entry secret ONLY to YubiKey recipient(s) (no TPM).
+func (v *Vault) SealLevel3Secret(plain []byte) ([]byte, error) {
+	var out []byte
+	err := v.WithExclusiveTx(func() error {
+		if v.mode != ModeAge {
+			return errors.New("level-3 (YubiKey-only) entries require an age vault (`--unlock age` or `rekey age`)")
+		}
+		var sErr error
+		out, sErr = v.sealLevel3Locked(plain)
+		return sErr
+	})
+	return out, err
+}
+
+// UnsealLevel3Secret decrypts a level-3 LockedSecret using YubiKey identity only.
+func (v *Vault) UnsealLevel3Secret(locked []byte, yubikeyIDs []age.Identity) ([]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.unsealLevel3Locked(locked, yubikeyIDs)
+}
+
+func (v *Vault) reencryptLevel1EntriesLocked(extraIDs []age.Identity) error {
+	if v.kind == KindPassword {
+		for i := range v.passwords.Entries {
+			e := &v.passwords.Entries[i]
+			if e.Level != LevelTPMPAM {
+				continue
+			}
+			var plain []byte
+			if len(e.LockedSecret) > 0 {
+				var err error
+				plain, err = v.unsealLevel1Locked(e.LockedSecret, extraIDs)
+				if err != nil {
+					return fmt.Errorf("re-encrypting level-1 password %q: %w", e.Name, err)
+				}
+			} else {
+				plain = append([]byte(nil), e.Password...)
+			}
+			locked, err := v.sealLevel1Locked(plain)
+			harden.Zero(plain)
+			if err != nil {
+				return fmt.Errorf("sealing level-1 password %q: %w", e.Name, err)
+			}
+			harden.Zero(e.Password)
+			e.Password = nil
+			e.LockedSecret = locked
+		}
+		return nil
+	}
+
+	for i := range v.contents.Credentials {
+		c := &v.contents.Credentials[i]
+		if c.Level != LevelTPMPAM {
+			continue
+		}
+		var plain []byte
+		if len(c.LockedSecret) > 0 {
+			var err error
+			plain, err = v.unsealLevel1Locked(c.LockedSecret, extraIDs)
+			if err != nil {
+				return fmt.Errorf("re-encrypting level-1 passkey %s: %w", c.RPID, err)
+			}
+		} else {
+			plain = append([]byte(nil), c.PrivateKey...)
+		}
+		locked, err := v.sealLevel1Locked(plain)
+		harden.Zero(plain)
+		if err != nil {
+			return fmt.Errorf("sealing level-1 passkey %s: %w", c.RPID, err)
+		}
+		harden.Zero(c.PrivateKey)
+		c.PrivateKey = nil
+		c.LockedSecret = locked
+	}
+	return nil
+}
+
+func (v *Vault) reencryptLevel3EntriesLocked(yubikeyIDs []age.Identity) error {
+	if len(v.level3RecipientStringsLocked()) == 0 {
+		return nil
+	}
+	if v.kind == KindPassword {
+		for i := range v.passwords.Entries {
+			e := &v.passwords.Entries[i]
+			if e.Level != LevelYubiKey || len(e.LockedSecret) == 0 {
+				continue
+			}
+			plain, err := v.unsealLevel3Locked(e.LockedSecret, yubikeyIDs)
+			if err != nil {
+				return fmt.Errorf("re-encrypting level-3 password %q: %w", e.Name, err)
+			}
+			locked, err := v.sealLevel3Locked(plain)
+			harden.Zero(plain)
+			if err != nil {
+				return err
+			}
+			e.LockedSecret = locked
+		}
+		return nil
+	}
+	for i := range v.contents.Credentials {
+		c := &v.contents.Credentials[i]
+		if c.Level != LevelYubiKey || len(c.LockedSecret) == 0 {
+			continue
+		}
+		plain, err := v.unsealLevel3Locked(c.LockedSecret, yubikeyIDs)
+		if err != nil {
+			return fmt.Errorf("re-encrypting level-3 passkey %s: %w", c.RPID, err)
+		}
+		locked, err := v.sealLevel3Locked(plain)
+		harden.Zero(plain)
+		if err != nil {
+			return err
+		}
+		c.LockedSecret = locked
+	}
+	return nil
+}
+
+// RekeyToAge migrates any vault to multi-recipient PQ age with automatic recovery backup.
+func (v *Vault) RekeyToAge(opts AgeCreateOptions, backupPath string) (string, error) {
+	var backupWritten string
+	err := v.WithExclusiveTx(func() error {
+		dir := filepath.Dir(v.path)
+		now := time.Now().UTC()
+		var (
+			recs []RecipientRecord
+			ids  []age.Identity
+		)
+		if !opts.SkipTPM {
+			if err := tpm.Available(); err != nil {
+				return err
+			}
+			l0, l1, err := agevault.EnsureMachineIdentities(dir, opts.HostLabel, opts.PCRs)
+			if err != nil {
+				return err
+			}
+			l0ID, err := l0.Unseal(tpm.UnsealAuth{})
+			if err != nil {
+				return fmt.Errorf("unsealing local TPM age identity: %w", err)
+			}
+			ids = append(ids, l0ID)
+			recs = append(recs,
+				RecipientRecord{Label: l0.Label, Role: agevault.RoleTPML0, Recipient: l0.Recipient, PCRs: l0.PCRs, AddedAt: now},
+				RecipientRecord{Label: l1.Label, Role: agevault.RoleTPML1, Recipient: l1.Recipient, PCRs: l1.PCRs, AddedAt: now},
+			)
+		}
+		for _, er := range opts.ExtraRecipients {
+			if _, _, err := agevault.ParseRecipient(er.Recipient); err != nil {
+				return err
+			}
+			if er.Role == "" {
+				er.Role = agevault.RoleYubiKey
+			}
+			if er.Label == "" {
+				er.Label = er.Role
+			}
+			if er.AddedAt.IsZero() {
+				er.AddedAt = now
+			}
+			recs = append(recs, er)
+		}
+
+		v.ageDir = dir
+		v.setRecipientsSliceLocked(recs)
+		if len(v.outerRecipientStringsLocked()) == 0 {
+			return errors.New("rekey to age requires at least one outer recipient (TPM or --recipient)")
+		}
+		if err := v.reencryptLevel1EntriesLocked(nil); err != nil {
+			return err
+		}
+
+		plain, err := v.marshalPayloadLocked()
+		if err != nil {
+			return err
+		}
+		defer harden.Zero(plain)
+
+		newVaultBytes, err := agevault.Encrypt(plain, v.outerRecipientStringsLocked())
+		if err != nil {
+			return err
+		}
+
+		if backupPath != "" || v.mode != ModeAge {
+			bw, bErr := WriteBackupFromLiveLocked(v.path, v.kind, backupPath)
+			if bErr != nil {
+				return fmt.Errorf("creating pre-rekey recovery backup: %w", bErr)
+			}
+			backupWritten = bw
+		}
+
+		if err := CommitPair(v.path, newVaultBytes, nil); err != nil {
+			return err
+		}
+		v.clearKeyLocked()
+		v.mode = ModeAge
+		v.ageIDs = ids
+		v.ageDir = dir
+		v.upgradedFromV1 = false
+		return nil
+	})
+	return backupWritten, err
+}
+
+// EnrollMachine opens an existing ModeAge vault with extraIDs (e.g. YubiKey) and enrolls this PC's L0+L1 TPM keys.
+func EnrollMachine(path string, kind Kind, extraIDs []age.Identity, hostLabel string, pcrs []int) (l0Rec, l1Rec string, err error) {
+	if err := tpm.Available(); err != nil {
+		return "", "", err
+	}
+	v, err := OpenAge(path, kind, extraIDs)
+	if err != nil {
+		return "", "", err
+	}
+	defer v.Close()
+
+	err = v.WithExclusiveTx(func() error {
+		l0, l1, err := agevault.EnsureMachineIdentities(v.ageDir, hostLabel, pcrs)
+		if err != nil {
+			return err
+		}
+		l0ID, err := l0.Unseal(tpm.UnsealAuth{})
+		if err != nil {
+			return fmt.Errorf("verifying newly sealed L0 TPM identity: %w", err)
+		}
+
+		now := time.Now().UTC()
+		recs := upsertRecipient(v.recipientsSliceLocked(), RecipientRecord{
+			Label: l0.Label, Role: agevault.RoleTPML0, Recipient: l0.Recipient, PCRs: l0.PCRs, AddedAt: now,
+		})
+		recs = upsertRecipient(recs, RecipientRecord{
+			Label: l1.Label, Role: agevault.RoleTPML1, Recipient: l1.Recipient, PCRs: l1.PCRs, AddedAt: now,
+		})
+		v.setRecipientsSliceLocked(recs)
+
+		if err := v.reencryptLevel1EntriesLocked(extraIDs); err != nil {
+			return err
+		}
+		v.ageIDs = append([]age.Identity{l0ID}, v.ageIDs...)
+		l0Rec, l1Rec = l0.Recipient, l1.Recipient
+		return v.saveLocked()
+	})
+	return l0Rec, l1Rec, err
+}
+
+// AddRecipient adds a new recipient (yubikey, recovery, or another machine) and re-encrypts the vault.
+func (v *Vault) AddRecipient(rec RecipientRecord, extraIDs []age.Identity) error {
+	if _, _, err := agevault.ParseRecipient(rec.Recipient); err != nil {
+		return err
+	}
+	if rec.Role == "" {
+		rec.Role = agevault.RoleYubiKey
+	}
+	if rec.Label == "" {
+		rec.Label = rec.Role
+	}
+	if rec.AddedAt.IsZero() {
+		rec.AddedAt = time.Now().UTC()
+	}
+
+	return v.WithExclusiveTx(func() error {
+		if v.mode != ModeAge {
+			return errors.New("recipient management requires an age vault (`--unlock age` or `rekey age`)")
+		}
+		recs := upsertRecipient(v.recipientsSliceLocked(), rec)
+		v.setRecipientsSliceLocked(recs)
+		if rec.Role == agevault.RoleTPML1 || rec.Role == agevault.RoleYubiKey || rec.Role == agevault.RoleRecovery {
+			if err := v.reencryptLevel1EntriesLocked(extraIDs); err != nil {
+				return err
+			}
+		}
+		if rec.Role == agevault.RoleYubiKey && len(extraIDs) > 0 {
+			if err := v.reencryptLevel3EntriesLocked(extraIDs); err != nil {
+				return err
+			}
+		}
+		return v.saveLocked()
+	})
+}
+
+// RemoveRecipient removes matching recipients by label or recipient prefix and re-encrypts the vault.
+func (v *Vault) RemoveRecipient(selector string, extraIDs []age.Identity) (int, error) {
+	needle := strings.TrimSpace(selector)
+	if needle == "" {
+		return 0, errors.New("recipient selector must not be empty")
+	}
+	removed := 0
+	err := v.WithExclusiveTx(func() error {
+		if v.mode != ModeAge {
+			return errors.New("recipient management requires an age vault")
+		}
+		cur := v.recipientsSliceLocked()
+		var kept []RecipientRecord
+		for _, r := range cur {
+			if r.Label == needle || r.Recipient == needle || strings.HasPrefix(r.Recipient, needle) {
+				removed++
+				continue
+			}
+			kept = append(kept, r)
+		}
+		if removed == 0 {
+			return fmt.Errorf("no recipient matches %q", selector)
+		}
+
+		hasOuter := false
+		for _, r := range kept {
+			if r.Role == agevault.RoleTPML0 || r.Role == agevault.RoleYubiKey || r.Role == agevault.RoleRecovery {
+				hasOuter = true
+				break
+			}
+		}
+		if !hasOuter {
+			return errors.New("refusing to remove the last outer decryption recipient")
+		}
+		v.setRecipientsSliceLocked(kept)
+		if len(v.level1RecipientStringsLocked()) > 0 {
+			if err := v.reencryptLevel1EntriesLocked(extraIDs); err != nil {
+				return err
+			}
+		}
+		return v.saveLocked()
+	})
+	return removed, err
+}
+
+func upsertRecipient(recs []RecipientRecord, add RecipientRecord) []RecipientRecord {
+	out := make([]RecipientRecord, 0, len(recs)+1)
+	replaced := false
+	for _, r := range recs {
+		if r.Recipient == add.Recipient || (r.Label == add.Label && r.Role == add.Role) {
+			if !replaced {
+				out = append(out, add)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	if !replaced {
+		out = append(out, add)
+	}
+	return out
+}
+
+// MergeStats summarizes records added and updated by MergeFrom.
+type MergeStats struct {
+	Added   int
+	Updated int
+	Kept    int
+}
+
+// MergeFrom merges entries and recipients from another vault of the same kind into v.
+func (v *Vault) MergeFrom(other *Vault) (MergeStats, error) {
+	var stats MergeStats
+	if other == nil {
+		return stats, errors.New("other vault is nil")
+	}
+	if v.kind != other.kind {
+		return stats, fmt.Errorf("cannot merge %s vault into %s vault", other.kind, v.kind)
+	}
+
+	err := v.WithExclusiveTx(func() error {
+		otherRecs, _ := other.Recipients()
+		mergedRecs := append([]RecipientRecord(nil), v.recipientsSliceLocked()...)
+		for _, r := range otherRecs {
+			mergedRecs = upsertRecipient(mergedRecs, r)
+		}
+		if v.mode == ModeAge {
+			v.setRecipientsSliceLocked(mergedRecs)
+		}
+
+		if v.kind == KindPassword {
+			otherEntries, err := other.ListPasswords()
+			if err != nil {
+				return err
+			}
+			idxByName := map[string]int{}
+			for i, e := range v.passwords.Entries {
+				idxByName[e.Name] = i
+			}
+			for _, oe := range otherEntries {
+				if idx, exists := idxByName[oe.Name]; !exists {
+					v.passwords.Entries = append(v.passwords.Entries, clonePasswordRecord(oe))
+					idxByName[oe.Name] = len(v.passwords.Entries) - 1
+					stats.Added++
+				} else if oe.UpdatedAt.After(v.passwords.Entries[idx].UpdatedAt) {
+					v.passwords.Entries[idx] = clonePasswordRecord(oe)
+					stats.Updated++
+				} else {
+					stats.Kept++
+				}
+			}
+			return v.saveLocked()
+		}
+
+		otherCreds := other.List()
+		for _, oc := range otherCreds {
+			idx := -1
+			for i, c := range v.contents.Credentials {
+				if bytes.Equal(c.ID, oc.ID) {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				v.contents.Credentials = append(v.contents.Credentials, cloneCredential(oc))
+				stats.Added++
+				continue
+			}
+			cur := &v.contents.Credentials[idx]
+			changed := false
+			if oc.SignCount > cur.SignCount {
+				cur.SignCount = oc.SignCount
+				changed = true
+			}
+			if cur.Group == "" && oc.Group != "" {
+				cur.Group = oc.Group
+				changed = true
+			}
+			if changed {
+				stats.Updated++
+			} else {
+				stats.Kept++
+			}
+		}
+		return v.saveLocked()
+	})
+	return stats, err
+}

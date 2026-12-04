@@ -13,8 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 type scriptedApprover struct {

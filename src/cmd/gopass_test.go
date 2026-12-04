@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 func TestGopassPasswordWorkflow(t *testing.T) {
@@ -259,7 +259,7 @@ func TestPasskeyHierarchyAndLevelOps(t *testing.T) {
 
 func TestBrokerGopassActions(t *testing.T) {
 	dir := t.TempDir()
-	sock := filepath.Join(dir, "secy.sock")
+	sock := filepath.Join(dir, "besa.sock")
 	pkVault := filepath.Join(dir, "vault.pkv.passkey")
 	pwVault := filepath.Join(dir, "vault.pkv.password")
 

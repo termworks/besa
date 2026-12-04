@@ -12,14 +12,14 @@ import (
 
 func TestFormatVersion(t *testing.T) {
 	got := formatVersion("v0.1.0", "230caa9", "2026-09-17")
-	want := "secy v0.1.0 (230caa9, 2026-09-17)"
+	want := "besa v0.1.0 (230caa9, 2026-09-17)"
 	if got != want {
 		t.Fatalf("formatVersion = %q, want %q", got, want)
 	}
 	if got := formatVersion("0.1.0", "230caa9", "2026-09-17"); got != want {
 		t.Fatalf("missing v prefix: got %q, want %q", got, want)
 	}
-	if got := formatVersion("", "", ""); got != "secy dev (none, unknown)" {
+	if got := formatVersion("", "", ""); got != "besa dev (none, unknown)" {
 		t.Fatalf("empty fields = %q", got)
 	}
 }
@@ -63,7 +63,7 @@ func TestApplyBuildInfoSaysDirtyOnce(t *testing.T) {
 		},
 	}
 	got := formatVersion(applyBuildInfo("dev", "none", "unknown", info))
-	want := "secy v0.0.0-20260917121223-05aa67b1c2d3 (05aa67b-dirty, 2026-09-17)"
+	want := "besa v0.0.0-20260917121223-05aa67b1c2d3 (05aa67b-dirty, 2026-09-17)"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -126,7 +126,7 @@ func TestVersionFlagWithLdflags(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the binary; skipped with -short")
 	}
-	bin := filepath.Join(t.TempDir(), "secy")
+	bin := filepath.Join(t.TempDir(), "besa")
 	ldflags := "-X main.version=v0.1.0 -X main.commit=230caa9 -X main.commitDate=2026-09-17"
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
 	build := exec.Command(goBin, "build", "-ldflags", ldflags, "-o", bin, "..")
@@ -139,11 +139,11 @@ func TestVersionFlagWithLdflags(t *testing.T) {
 	cmd := exec.Command(bin, "-version")
 	out, err = cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("secy -version: %v\n%s", err, out)
+		t.Fatalf("besa -version: %v\n%s", err, out)
 	}
 	got := strings.TrimSpace(string(out))
-	want := "secy v0.1.0 (230caa9, 2026-09-17)"
+	want := "besa v0.1.0 (230caa9, 2026-09-17)"
 	if got != want {
-		t.Fatalf("secy -version printed %q, want %q", got, want)
+		t.Fatalf("besa -version printed %q, want %q", got, want)
 	}
 }

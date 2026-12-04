@@ -3,10 +3,10 @@ package fido
 import (
 	"github.com/fxamacker/cbor/v2"
 
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
-// DefaultAAGUID identifies the Secy virtual FIDO2 authenticator.
+// DefaultAAGUID identifies the Besa virtual FIDO2 authenticator.
 var DefaultAAGUID = [16]byte{
 	0x9d, 0x3a, 0x5b, 0x71, 0x2c, 0x84, 0x4e, 0x1f,
 	0xa7, 0x60, 0xc3, 0x18, 0xe5, 0x02, 0xbb, 0x46,

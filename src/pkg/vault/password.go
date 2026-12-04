@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	recordExportFormat  = "secy-record"
-	recordExportVersion = 1
+	recordExportFormat       = "besa-record"
+	legacyRecordExportFormat = "secy-record"
+	recordExportVersion      = 1
 
 	MaxRecordFileBytes = 1 << 20
 	MaxNameBytes       = 256
@@ -104,12 +105,15 @@ func ValidatePasswordRecord(r PasswordRecord, requireTimestamps bool) error {
 			return err
 		}
 	}
-	if r.Level > LevelTPMPAMPhrase {
-		return fmt.Errorf("invalid security level %d (want 0, 1, or 2)", r.Level)
+	if r.Level > LevelYubiKey {
+		return fmt.Errorf("invalid security level %d (want 0, 1, 2, or 3)", r.Level)
 	}
-	if r.Level == LevelTPMPAMPhrase && len(r.LockedSecret) > 0 {
+	if len(r.LockedSecret) > 0 {
+		if r.Level == LevelTPMOnly {
+			return errors.New("level-0 stored password must not carry locked_secret")
+		}
 		if len(r.Password) > 0 {
-			return errors.New("level-2 stored password must not carry plaintext password")
+			return fmt.Errorf("level-%d stored password must not carry plaintext password", r.Level)
 		}
 	} else {
 		if len(r.Password) == 0 {
@@ -165,7 +169,7 @@ func UnmarshalPasswordExport(raw []byte) (PasswordRecord, error) {
 	if err := DecodeStrictJSON(raw, &env); err != nil {
 		return PasswordRecord{}, fmt.Errorf("invalid password record JSON: %w", err)
 	}
-	if env.Format != recordExportFormat {
+	if env.Format != recordExportFormat && env.Format != legacyRecordExportFormat {
 		return PasswordRecord{}, fmt.Errorf("unexpected record format %q (want %q)", env.Format, recordExportFormat)
 	}
 	if env.Version != recordExportVersion {

@@ -21,8 +21,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/harden"
-	"github.com/termworks/secy/src/pkg/tpm"
+	"filippo.io/age"
+
+	"github.com/termworks/besa/src/pkg/agevault"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/tpm"
 )
 
 const (
@@ -36,8 +39,9 @@ const (
 	headerLenV2     = 4 + 1 + 1 + saltLen + nonceLen
 	credentialIDLen = 32
 
-	passwordVaultPurpose       = "secy-passwords/v1"
-	legacyPasswordVaultPurpose = "llavero-passwords/v1"
+	passwordVaultPurpose           = "besa-passwords/v1"
+	legacySecyPasswordVaultPurpose = "secy-passwords/v1"
+	legacyPasswordVaultPurpose     = "llavero-passwords/v1"
 
 	FlagUserPresent  = 0x01
 	FlagUserVerified = 0x04
@@ -59,6 +63,7 @@ const (
 	ModePassphrase UnlockMode = 0
 	ModeTPM        UnlockMode = 1
 	ModeTPMPass    UnlockMode = 2
+	ModeAge        UnlockMode = 3
 )
 
 func (m UnlockMode) String() string {
@@ -69,12 +74,14 @@ func (m UnlockMode) String() string {
 		return "tpm"
 	case ModeTPMPass:
 		return "tpm+passphrase"
+	case ModeAge:
+		return "age"
 	default:
 		return fmt.Sprintf("unknown(%d)", byte(m))
 	}
 }
 
-// ParseUnlockMode parses passphrase, tpm, or tpm+passphrase.
+// ParseUnlockMode parses passphrase, tpm, tpm+passphrase, or age.
 func ParseUnlockMode(s string) (UnlockMode, error) {
 	switch s {
 	case "passphrase":
@@ -83,17 +90,20 @@ func ParseUnlockMode(s string) (UnlockMode, error) {
 		return ModeTPM, nil
 	case "tpm+passphrase":
 		return ModeTPMPass, nil
+	case "age":
+		return ModeAge, nil
 	default:
-		return 0, fmt.Errorf("unknown unlock mode %q (want passphrase, tpm, or tpm+passphrase)", s)
+		return 0, fmt.Errorf("unknown unlock mode %q (want passphrase, tpm, tpm+passphrase, or age)", s)
 	}
 }
 
 func (m UnlockMode) NeedsPassphrase() bool { return m == ModePassphrase || m == ModeTPMPass }
 func (m UnlockMode) NeedsTPM() bool        { return m == ModeTPM || m == ModeTPMPass }
+func (m UnlockMode) IsAge() bool           { return m == ModeAge }
 
 var (
 	ErrBadPassphrase = errors.New("wrong passphrase, or vault file is corrupt")
-	ErrVaultRekeyed  = errors.New("vault was rekeyed externally; restart secy serve to unlock with the new credentials")
+	ErrVaultRekeyed  = errors.New("vault was rekeyed externally; restart besa serve to unlock with the new credentials")
 )
 
 // RPEntity describes a WebAuthn relying party.
@@ -131,7 +141,17 @@ type StoredCredential struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
+// RecipientRecord describes one age recipient configured on a ModeAge vault.
+type RecipientRecord struct {
+	Label     string    `json:"label"`
+	Role      string    `json:"role"`
+	Recipient string    `json:"recipient"`
+	PCRs      []int     `json:"pcrs,omitempty"`
+	AddedAt   time.Time `json:"added_at"`
+}
+
 type vaultContents struct {
+	Recipients  []RecipientRecord  `json:"recipients,omitempty"`
 	Credentials []StoredCredential `json:"credentials"`
 }
 
@@ -150,8 +170,9 @@ type PasswordRecord struct {
 }
 
 type passwordVaultContents struct {
-	Purpose string           `json:"purpose"`
-	Entries []PasswordRecord `json:"entries"`
+	Purpose    string            `json:"purpose"`
+	Recipients []RecipientRecord `json:"recipients,omitempty"`
+	Entries    []PasswordRecord  `json:"entries"`
 }
 
 // Vault manages an encrypted passkey or password file on disk.
@@ -162,6 +183,8 @@ type Vault struct {
 	key            []byte
 	salt           []byte
 	mode           UnlockMode
+	ageIDs         []age.Identity
+	ageDir         string
 	blobDigest     [32]byte
 	hasBlobDigest  bool
 	upgradedFromV1 bool
@@ -180,9 +203,9 @@ func DefaultPathFor(kind Kind) string {
 		dir = filepath.Join(home, ".local", "share")
 	}
 	if kind == KindPassword {
-		return filepath.Join(dir, "secy", "vault.pkv.password")
+		return filepath.Join(dir, "besa", "vault.pkv.password")
 	}
-	return filepath.Join(dir, "secy", "vault.pkv.passkey")
+	return filepath.Join(dir, "besa", "vault.pkv.passkey")
 }
 
 // TPMBlobPath returns the companion TPM blob path for vaultPath.
@@ -257,8 +280,11 @@ func deriveVaultKey(mode UnlockMode, salt, passphrase, tpmSecret []byte, legacyV
 
 // ParseHeaderBytes parses the unlock mode from raw vault file bytes.
 func ParseHeaderBytes(raw []byte) (UnlockMode, error) {
+	if agevault.IsAgeFile(raw) {
+		return ModeAge, nil
+	}
 	if len(raw) < headerLenV1 || string(raw[0:4]) != vaultMagic {
-		return 0, errors.New("not a secy vault file")
+		return 0, errors.New("not a besa vault file")
 	}
 	switch raw[4] {
 	case vaultVersion1:
@@ -300,7 +326,7 @@ func ReadHeader(path string) (UnlockMode, error) {
 
 func decryptVaultBytes(raw, tpmBlob, passphrase []byte) (plain []byte, mode UnlockMode, key, salt []byte, legacyV1 bool, err error) {
 	if len(raw) < headerLenV1 || string(raw[0:4]) != vaultMagic {
-		return nil, 0, nil, nil, false, errors.New("not a secy vault file")
+		return nil, 0, nil, nil, false, errors.New("not a besa vault file")
 	}
 
 	var headerLen int
@@ -429,7 +455,7 @@ func decodeTypedPayload(plain []byte, expectedKind Kind) (vaultContents, passwor
 		}
 	}
 
-	isPasswordPayload := purpose == passwordVaultPurpose || purpose == legacyPasswordVaultPurpose
+	isPasswordPayload := purpose == passwordVaultPurpose || purpose == legacySecyPasswordVaultPurpose || purpose == legacyPasswordVaultPurpose
 	if purpose != "" && !isPasswordPayload {
 		return vaultContents{}, passwordVaultContents{}, fmt.Errorf("unsupported vault purpose %q", purpose)
 	}
@@ -617,7 +643,7 @@ func (v *Vault) Mode() UnlockMode {
 func (v *Vault) HasKey() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return len(v.key) > 0
+	return len(v.key) > 0 || len(v.ageIDs) > 0
 }
 
 // SetCredentials replaces the passkey list in memory and saves to disk.
@@ -641,8 +667,11 @@ func (v *Vault) refreshFromDiskLocked() error {
 	if err != nil {
 		return err
 	}
+	if agevault.IsAgeFile(raw) {
+		return v.refreshAgeFromDiskLocked(raw)
+	}
 	if len(raw) < headerLenV1 || string(raw[0:4]) != vaultMagic {
-		return errors.New("not a secy vault file")
+		return errors.New("not a besa vault file")
 	}
 
 	var (
@@ -725,6 +754,7 @@ func (v *Vault) refreshFromDiskLocked() error {
 func (v *Vault) clearKeyLocked() {
 	harden.Zero(v.key)
 	v.key = nil
+	v.ageIDs = nil
 	v.hasBlobDigest = false
 }
 
@@ -756,6 +786,19 @@ func (v *Vault) saveLocked() error {
 		return err
 	}
 	defer harden.Zero(plain)
+
+	if v.mode == ModeAge {
+		recs := v.outerRecipientStringsLocked()
+		out, err := agevault.Encrypt(plain, recs)
+		if err != nil {
+			return err
+		}
+		if err := WriteFileAtomic(v.path, out, 0o600); err != nil {
+			return err
+		}
+		v.upgradedFromV1 = false
+		return nil
+	}
 
 	out, err := encryptVaultBytesWithKey(v.key, v.salt, v.mode, plain)
 	if err != nil {
@@ -994,17 +1037,33 @@ func (v *Vault) AddCredentialWithLevel(rp RPEntity, user UserEntity, exclude []C
 				return nil
 			}
 		}
+		storedCred := cred
+		if storedCred.Level == LevelTPMPAM && v.mode == ModeAge {
+			locked, sErr := v.sealLevel1Locked(pkcs8)
+			if sErr != nil {
+				return sErr
+			}
+			storedCred.PrivateKey = nil
+			storedCred.LockedSecret = locked
+		} else if storedCred.Level == LevelYubiKey {
+			locked, sErr := v.sealLevel3Locked(pkcs8)
+			if sErr != nil {
+				return sErr
+			}
+			storedCred.PrivateKey = nil
+			storedCred.LockedSecret = locked
+		}
 		replaced := false
 		for i := range v.contents.Credentials {
 			c := &v.contents.Credentials[i]
 			if c.RPID == rp.ID && bytes.Equal(c.UserID, user.ID) {
-				v.contents.Credentials[i] = cred
+				v.contents.Credentials[i] = storedCred
 				replaced = true
 				break
 			}
 		}
 		if !replaced {
-			v.contents.Credentials = append(v.contents.Credentials, cred)
+			v.contents.Credentials = append(v.contents.Credentials, storedCred)
 		}
 		return v.saveLocked()
 	})
@@ -1107,10 +1166,24 @@ func (v *Vault) SignAssertionTxWithKey(rpID string, credID []byte, allow []Crede
 		}
 		c := v.contents.Credentials[idx]
 		rawKey := c.PrivateKey
-		if c.Level == LevelTPMPAMPhrase {
+		if c.Level == LevelTPMPAM && len(c.LockedSecret) > 0 {
+			unwrapped, uErr := v.unsealLevel1Locked(c.LockedSecret, nil)
+			if uErr != nil {
+				return fmt.Errorf("unlocking level-1 passkey: %w", uErr)
+			}
+			defer harden.Zero(unwrapped)
+			rawKey = unwrapped
+		} else if c.Level == LevelTPMPAMPhrase {
 			unwrapped, uErr := UnsealEntrySecret(KindPasskey, PasskeyEntryIdentity(c.ID), entryPassphrase, c.LockedSecret)
 			if uErr != nil {
 				return fmt.Errorf("unlocking level-2 passkey: %w", uErr)
+			}
+			defer harden.Zero(unwrapped)
+			rawKey = unwrapped
+		} else if c.Level == LevelYubiKey && len(c.LockedSecret) > 0 {
+			unwrapped, uErr := v.unsealLevel3Locked(c.LockedSecret, nil)
+			if uErr != nil {
+				return fmt.Errorf("unlocking level-3 passkey: %w", uErr)
 			}
 			defer harden.Zero(unwrapped)
 			rawKey = unwrapped

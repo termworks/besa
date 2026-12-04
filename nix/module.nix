@@ -1,15 +1,15 @@
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.services.secy;
+  cfg = config.services.besa;
 in
 {
-  options.services.secy = {
-    enable = lib.mkEnableOption "secy privileged FIDO2 authenticator and Polkit/PAM credential broker";
+  options.services.besa = {
+    enable = lib.mkEnableOption "besa privileged FIDO2 authenticator and Polkit/PAM credential broker";
 
     package = lib.mkOption {
       type = lib.types.package;
-      description = "The secy package to install and run.";
+      description = "The besa package to install and run.";
     };
 
     user = lib.mkOption {
@@ -19,32 +19,32 @@ in
 
     socketPath = lib.mkOption {
       type = lib.types.str;
-      default = "/run/secy/secy.sock";
+      default = "/run/besa/besa.sock";
       description = "Unix socket path exposed by the broker.";
     };
 
     passkeyVault = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/secy/vault.pkv.passkey";
-      description = "Passkey vault path under /var/lib/secy.";
+      default = "/var/lib/besa/vault.pkv.passkey";
+      description = "Passkey vault path under /var/lib/besa.";
     };
 
     passwordVault = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/secy/vault.pkv.password";
-      description = "Password vault path under /var/lib/secy.";
+      default = "/var/lib/besa/vault.pkv.password";
+      description = "Password vault path under /var/lib/besa.";
     };
 
     unlockMode = lib.mkOption {
-      type = lib.types.enum [ "tpm" "passphrase" "tpm+passphrase" ];
+      type = lib.types.enum [ "tpm" "age" "passphrase" "tpm+passphrase" ];
       default = "tpm";
       description = "Unlock mode when initializing the passkey vault.";
     };
 
     defaultLevel = lib.mkOption {
-      type = lib.types.enum [ 0 1 2 ];
+      type = lib.types.enum [ 0 1 2 3 ];
       default = 0;
-      description = "Default security level for newly browser-registered passkeys (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase).";
+      description = "Default security level for newly registered credentials (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase, 3=YubiKey).";
     };
 
     noUHID = lib.mkOption {
@@ -55,31 +55,29 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # Installs the secy binary plus share/polkit-1/actions/com.termworks.secy.policy.
     environment.systemPackages = [ cfg.package ];
 
     security.polkit.enable = true;
 
-    users.groups.secy = { };
-    # Group membership grants connect access to /run/secy/secy.sock only; /var/lib/secy is 0700.
-    users.users.${cfg.user}.extraGroups = [ "secy" ];
+    users.groups.besa = { };
+    users.users.${cfg.user}.extraGroups = [ "besa" ];
 
-    systemd.services.secy = {
-      description = "Secy privileged FIDO2 authenticator and Polkit/PAM credential broker";
+    systemd.services.besa = {
+      description = "Besa privileged FIDO2 authenticator and Polkit/PAM credential broker";
       after = [ "dbus.service" "polkit.service" "systemd-udevd.service" ];
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {
         Type = "simple";
         User = "root";
-        Group = "secy";
-        StateDirectory = "secy";
+        Group = "besa";
+        StateDirectory = "besa";
         StateDirectoryMode = "0700";
-        RuntimeDirectory = "secy";
+        RuntimeDirectory = "besa";
         RuntimeDirectoryMode = "0750";
         ExecStart = lib.concatStringsSep " " (
           [
-            "${cfg.package}/bin/secy"
+            "${cfg.package}/bin/besa"
             "serve"
             "--broker"
             "--broker-socket"

@@ -3,11 +3,11 @@ package main
 import (
 	"os"
 
-	"github.com/termworks/secy/src/cmd"
+	"github.com/termworks/besa/src/cmd"
 )
 
 var (
-	version    = "0.2.2"
+	version    = "0.3.0"
 	commit     = "none"
 	commitDate = "unknown"
 )

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 type credentialActionSpec struct {
@@ -23,67 +23,85 @@ var credentialActions = []credentialActionSpec{
 	{
 		Name:    "init",
 		Summary: "create an empty encrypted vault",
-		Usage:   "secy %s init [--vault PATH] [--unlock tpm|passphrase|tpm+passphrase] [--passphrase-fd N] [--mlock=false]",
-		Notes:   "Creation only. Changing unlock mode or passphrase on an existing vault requires `rekey`.",
+		Usage:   "besa %s init [--vault PATH] [--unlock tpm|age|passphrase|tpm+passphrase] [--recipient REC]... [--pcr 7] [--passphrase-fd N] [--mlock=false]",
+		Notes:   "Creation only. `--unlock age` creates a multi-recipient post-quantum ML-KEM-768+X25519 vault sealed to this PC's TPM plus optional YubiKey/recovery recipients. Changing mode later requires `rekey`.",
 	},
 	{
 		Name:    "add",
 		Summary: "store or import a credential record (aliases: insert, import)",
-		Usage:   "secy %s add [OPTIONS] [NAME]",
+		Usage:   "besa %s add [OPTIONS] [NAME]",
 		Notes:   "Passwords accept hidden entry (`add path/to/secret`), `--multiline` (stdin), `--file FILE`, or `--input FILE` (JSON). Passkeys require `--input FILE` and import the complete record including private key. Use `--replace` to overwrite an existing record.",
 	},
 	{
 		Name:    "list",
 		Summary: "list non-secret metadata as a tree or table (alias: ls)",
-		Usage:   "secy %s list [--vault PATH] [--table|--json] [--passphrase-fd N] [--mlock=false] [PREFIX]",
+		Usage:   "besa %s list [--vault PATH] [--table|--json] [--passphrase-fd N] [--mlock=false] [PREFIX]",
 		Notes:   "Renders a gopass-style hierarchy tree by default. Pass `--table` for aligned columns or `--json` for machine output (prints `[]` when empty). Never outputs secrets.",
 	},
 	{
 		Name:    "get",
 		Summary: "retrieve or export a secret record (alias: export)",
-		Usage:   "secy %s get [--vault PATH] [--full|--field KEY|--json] [--clip] [--output FILE] [--passphrase-fd N] [--entry-passphrase-fd N] SELECTOR",
+		Usage:   "besa %s get [--vault PATH] [--full|--field KEY|--json] [--clip] [--output FILE] [--passphrase-fd N] [--entry-passphrase-fd N] SELECTOR",
 		Notes:   "For passwords, prints line 1 (exact bytes, no newline) by default; use `--full` for the entire multi-line body, `--field KEY` for a `key: value` header, `--clip` to copy to clipboard, or `--json` to export JSON. For passkeys, exports the complete record including private key.",
 	},
 	{
 		Name:    "delete",
 		Summary: "delete selected records (alias: rm)",
-		Usage:   "secy %s delete [--vault PATH] [--all] [--yes] [--passphrase-fd N] [--mlock=false] SELECTOR",
+		Usage:   "besa %s delete [--vault PATH] [--all] [--yes] [--passphrase-fd N] [--mlock=false] SELECTOR",
 		Notes:   "Shows affected records before deleting. Deleting a folder prefix or multiple matches requires `--all`. Requires typed confirmation unless `--yes` is set (never skips PAM authentication on level 1/2 entries).",
 	},
 	{
 		Name:    "find",
 		Summary: "search entries by path or metadata (aliases: search, grep)",
-		Usage:   "secy %s find [--vault PATH] [--json] [--passphrase-fd N] QUERY",
+		Usage:   "besa %s find [--vault PATH] [--json] [--passphrase-fd N] QUERY",
 		Notes:   "Case-insensitive substring search over non-secret metadata (paths, usernames, URLs, sites, accounts, groups).",
 	},
 	{
 		Name:    "mv",
 		Summary: "move or rename an entry, folder, or passkey group (aliases: move, rename)",
-		Usage:   "secy %s mv [--vault PATH] [--replace] [--passphrase-fd N] [--entry-passphrase-fd N] SRC DST",
+		Usage:   "besa %s mv [--vault PATH] [--replace] [--passphrase-fd N] [--entry-passphrase-fd N] SRC DST",
 		Notes:   "For passwords, renames an entry (trailing `/` moves into folder) or moves a whole folder prefix. For passkeys, moves a passkey into a display group folder (use `-` or `/` to clear the group).",
 	},
 	{
 		Name:    "level",
-		Summary: "change an entry's security level (0, 1, or 2)",
-		Usage:   "secy %s level [--vault PATH] [--passphrase-fd N] [--entry-passphrase-fd N] SELECTOR 0|1|2",
-		Notes:   "Transitions an existing entry between level 0 (TPM only), level 1 (TPM+PAM), and level 2 (TPM+PAM+entry passphrase). Enforces PAM auth when moving to or from level 1/2.",
+		Summary: "change an entry's security level (0, 1, 2, or 3)",
+		Usage:   "besa %s level [--vault PATH] [--passphrase-fd N] [--entry-passphrase-fd N] [--identity FILE] SELECTOR 0|1|2|3",
+		Notes:   "Transitions an entry between level 0 (TPM), level 1 (PolicySigned TPM + PAM), level 2 (PAM + entry passphrase), and level 3 (YubiKey-only PQ age).",
+	},
+	{
+		Name:    "recipients",
+		Summary: "list, add, or remove age recipients and audit PQ status",
+		Usage:   "besa %s recipients [--vault PATH] [--role yubikey|recovery|tpm-l0|tpm-l1] [--label NAME] [--identity FILE] [--json] [list|add REC|remove SEL]",
+		Notes:   "Inspects configured age recipients, warns if any classical recipient weakens PQ guarantees, and adds/revokes machines or YubiKeys with immediate re-encryption.",
+	},
+	{
+		Name:    "enroll",
+		Summary: "enroll this machine's PQ TPM keys into a synced age vault",
+		Usage:   "besa %s enroll [--vault PATH] [--identity FILE] [--label HOST] [--pcr 7]",
+		Notes:   "Unlocks an existing age vault with your YubiKey/external identity, seals fresh L0 and PolicySigned L1 PQ TPM keys for this PC, and re-encrypts the vault.",
+	},
+	{
+		Name:    "merge",
+		Summary: "merge entries and recipients from another vault file",
+		Usage:   "besa %s merge [--vault PATH] [--identity FILE] OTHER_VAULT",
+		Notes:   "Merges two diverged copies of a vault per entry (newer UpdatedAt for passwords, union + max SignCount for passkeys) and unions recipients.",
 	},
 	{
 		Name:    "rekey",
 		Summary: "change unlock mode and/or master passphrase",
-		Usage:   "secy %s rekey [--vault PATH] [--passphrase-fd N] [--new-passphrase-fd N] [--backup PATH] [--mlock=false] MODE",
-		Notes:   "Supports all transitions including same-mode passphrase rotation. Stages and verifies full records and writes an encrypted recovery backup before committing.",
+		Usage:   "besa %s rekey [--vault PATH] [--recipient REC]... [--pcr 7] [--passphrase-fd N] [--new-passphrase-fd N] [--backup PATH] [--mlock=false] MODE",
+		Notes:   "Supports all transitions (passphrase, tpm, tpm+passphrase, age). Stages and verifies records and writes an encrypted recovery backup before committing.",
 	},
 	{
 		Name:    "backup",
 		Summary: "write one encrypted backup bundle containing all required vault components",
-		Usage:   "secy %s backup [--vault PATH] [--passphrase-fd N] [--mlock=false] --output FILE",
+		Usage:   "besa %s backup [--vault PATH] [--passphrase-fd N] [--mlock=false] --output FILE",
 		Notes:   "Writes a mode-0600 versioned backup containing encrypted vault bytes and required TPM blob. TPM-bound backups remain tied to this machine's TPM; use `export`/`get` for portable plaintext transfer.",
 	},
 	{
 		Name:    "restore",
 		Summary: "validate and restore an encrypted backup bundle",
-		Usage:   "secy %s restore [--vault PATH] [--passphrase-fd N] [--replace] [--backup PATH] [--mlock=false] --input FILE",
+		Usage:   "besa %s restore [--vault PATH] [--passphrase-fd N] [--replace] [--backup PATH] [--mlock=false] --input FILE",
 		Notes:   "Verifies backup kind and decryption before touching destination. Refuses existing destinations unless `--replace` is given (which backs up the existing destination first).",
 	},
 }
@@ -92,28 +110,28 @@ var passwordOnlyActions = []credentialActionSpec{
 	{
 		Name:         "show",
 		Summary:      "print a full multi-line password entry",
-		Usage:        "secy %s show [--only|--field KEY] [--clip] [--output FILE] [--entry-passphrase-fd N] PATH",
+		Usage:        "besa %s show [--only|--field KEY] [--clip] [--output FILE] [--entry-passphrase-fd N] PATH",
 		Notes:        "Prints the full gopass-style secret document (line 1 password plus lines 2+ metadata/notes). Pass `--only` (`-o`) for line 1 only or `--clip` (`-c`) to copy line 1 to clipboard.",
 		PasswordOnly: true,
 	},
 	{
 		Name:         "edit",
 		Summary:      "edit a password entry in $EDITOR (RAM-only temp file)",
-		Usage:        "secy %s edit [--level 0|1|2] [--entry-passphrase-fd N] PATH",
+		Usage:        "besa %s edit [--level 0|1|2] [--entry-passphrase-fd N] PATH",
 		Notes:        "Decrypts into a mode-0600 file under /dev/shm, launches $VISUAL/$EDITOR, syncs `username:`/`url:` headers from lines 2+, re-encrypts into the vault, and zeroes the temp file.",
 		PasswordOnly: true,
 	},
 	{
 		Name:         "generate",
 		Summary:      "generate a random password and store it (alias: gen)",
-		Usage:        "secy %s generate [--length N] [--no-symbols] [--replace] [--clip] [--level 0|1|2] PATH [LEN]",
+		Usage:        "besa %s generate [--length N] [--no-symbols] [--replace] [--clip] [--level 0|1|2] PATH [LEN]",
 		Notes:        "Generates a CSPRNG password (default 24 chars) and stores it at PATH. With `--replace`, preserves lines 2+ of an existing multi-line entry.",
 		PasswordOnly: true,
 	},
 	{
 		Name:         "cp",
 		Summary:      "copy a password entry to a new path (alias: copy)",
-		Usage:        "secy %s cp [--replace] [--entry-passphrase-fd N] SRC DST",
+		Usage:        "besa %s cp [--replace] [--entry-passphrase-fd N] SRC DST",
 		Notes:        "Copies a password entry to DST (trailing `/` copies into folder). Enforces PAM auth on level 1/2 and re-seals level-2 entries for DST.",
 		PasswordOnly: true,
 	},
@@ -177,38 +195,45 @@ func findCredentialAction(kind vault.Kind, name string) (*credentialActionSpec, 
 }
 
 type credentialCmdOpts struct {
-	vaultPath   string
-	vaultSet    bool
-	socketPath  string
-	local       bool
-	unlock      string
-	level       uint8
-	levelSet    bool
-	passFD      int
-	newPassFD   int
-	entryPassFD int
-	passwordFD  int
-	inputPath   string
-	filePath    string
-	outputPath  string
-	backupPath  string
-	username    string
-	url         string
-	field       string
-	jsonOut     bool
-	table       bool
-	full        bool
-	only        bool
-	clip        bool
-	multiline   bool
-	noSymbols   bool
-	genLength   int
-	replace     bool
-	yes         bool
-	all         bool
-	mlock       bool
-	selector    string
-	target      string
+	vaultPath     string
+	vaultSet      bool
+	socketPath    string
+	local         bool
+	unlock        string
+	level         uint8
+	levelSet      bool
+	passFD        int
+	newPassFD     int
+	entryPassFD   int
+	passwordFD    int
+	inputPath     string
+	filePath      string
+	outputPath    string
+	backupPath    string
+	username      string
+	url           string
+	field         string
+	jsonOut       bool
+	table         bool
+	full          bool
+	only          bool
+	clip          bool
+	multiline     bool
+	noSymbols     bool
+	genLength     int
+	replace       bool
+	yes           bool
+	all           bool
+	mlock         bool
+	selector      string
+	target        string
+	recipients    []string
+	identityPath  string
+	identityBytes []byte
+	pcrs          []string
+	role          string
+	label         string
+	noTPM         bool
 }
 
 func resolveBrokerSocketForCmd(svc *credentialService, opts credentialCmdOpts) string {
@@ -218,7 +243,7 @@ func resolveBrokerSocketForCmd(svc *credentialService, opts credentialCmdOpts) s
 	if opts.local || opts.vaultSet {
 		return ""
 	}
-	if envSock := os.Getenv("SECY_BROKER_SOCKET"); envSock != "" {
+	if envSock := os.Getenv("BESA_BROKER_SOCKET"); envSock != "" {
 		return envSock
 	}
 	cand := defaultBrokerSocket
@@ -241,9 +266,9 @@ func runCredentialCommand(svc *credentialService, kind vault.Kind, args []string
 	spec, aliasUsed, ok := findCredentialAction(kind, actionArg)
 	if !ok {
 		if spec != nil && spec.PasswordOnly {
-			return fmt.Errorf("action %q is only valid for `secy password`, not `secy passkey`", actionArg)
+			return fmt.Errorf("action %q is only valid for `besa password`, not `besa passkey`", actionArg)
 		}
-		return fmt.Errorf("unknown %s action %q (run `secy %s --help`)", kind, actionArg, kind)
+		return fmt.Errorf("unknown %s action %q (run `besa %s --help`)", kind, actionArg, kind)
 	}
 
 	rest := args[1:]
@@ -289,6 +314,12 @@ func runCredentialCommand(svc *credentialService, kind vault.Kind, args []string
 		return svc.findRecords(kind, opts)
 	case "level":
 		return svc.setRecordLevel(kind, opts)
+	case "recipients":
+		return svc.manageRecipients(kind, opts)
+	case "enroll":
+		return svc.enrollMachine(kind, opts)
+	case "merge":
+		return svc.mergeVault(kind, opts)
 	case "delete":
 		return svc.deleteRecords(kind, opts)
 	case "rekey":
@@ -345,6 +376,12 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		replaceSet    bool
 		yesSet        bool
 		allSet        bool
+		recipientSet  bool
+		identitySet   bool
+		pcrSet        bool
+		roleSet       bool
+		labelSet      bool
+		noTPMSet      bool
 		positionals   []string
 		endOfFlags    bool
 	)
@@ -616,8 +653,50 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 				return opts, err
 			}
 			opts.mlock = b
+		case "recipient", "R":
+			v, err := nextVal("--recipient", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.recipients = append(opts.recipients, v)
+			recipientSet = true
+		case "identity", "i":
+			v, err := nextVal("--identity", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.identityPath = v
+			identitySet = true
+		case "pcr":
+			v, err := nextVal("--pcr", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.pcrs = append(opts.pcrs, v)
+			pcrSet = true
+		case "role":
+			v, err := nextVal("--role", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.role = v
+			roleSet = true
+		case "label":
+			v, err := nextVal("--label", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.label = v
+			labelSet = true
+		case "no-tpm":
+			b, err := parseBoolVal("--no-tpm", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.noTPM = b
+			noTPMSet = true
 		default:
-			return opts, fmt.Errorf("unknown flag %q for `secy %s %s`", arg, kind, action)
+			return opts, fmt.Errorf("unknown flag %q for `besa %s %s`", arg, kind, action)
 		}
 	}
 
@@ -640,13 +719,13 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		return opts, errors.New("--entry-passphrase-fd is not valid with this action")
 	}
 	if passwordFDSet && (kind != vault.KindPassword || action != "add") {
-		return opts, errors.New("--password-fd is only valid with `secy password add`")
+		return opts, errors.New("--password-fd is only valid with `besa password add`")
 	}
 	if (usernameSet || urlSet) && (kind != vault.KindPassword || (action != "add" && action != "generate")) {
-		return opts, errors.New("--username and --url are only valid with `secy password add` and `generate`")
+		return opts, errors.New("--username and --url are only valid with `besa password add` and `generate`")
 	}
 	if (fileSet || multilineSet) && (kind != vault.KindPassword || action != "add") {
-		return opts, errors.New("--file and --multiline are only valid with `secy password add`")
+		return opts, errors.New("--file and --multiline are only valid with `besa password add`")
 	}
 	if fileSet && multilineSet {
 		return opts, errors.New("--file and --multiline cannot be combined")
@@ -663,9 +742,25 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 	if backupSet && action != "rekey" && action != "restore" {
 		return opts, errors.New("--backup is only valid with `rekey` and `restore`")
 	}
-	if jsonSet && action != "list" && action != "get" && action != "find" {
-		return opts, errors.New("--json is only valid with `list`, `get`, and `find`")
+	if jsonSet && action != "list" && action != "get" && action != "find" && action != "recipients" {
+		return opts, errors.New("--json is only valid with `list`, `get`, `find`, and `recipients`")
 	}
+	if recipientSet && action != "init" && action != "rekey" {
+		return opts, errors.New("--recipient is only valid with `init` and `rekey` (use `recipients add` on existing vaults)")
+	}
+	if pcrSet && action != "init" && action != "rekey" && action != "enroll" {
+		return opts, errors.New("--pcr is only valid with `init`, `rekey`, and `enroll`")
+	}
+	if roleSet && action != "init" && action != "rekey" && action != "recipients" {
+		return opts, errors.New("--role is only valid with `init`, `rekey`, and `recipients`")
+	}
+	if labelSet && action != "init" && action != "rekey" && action != "enroll" && action != "recipients" {
+		return opts, errors.New("--label is only valid with `init`, `rekey`, `enroll`, and `recipients`")
+	}
+	if noTPMSet && action != "init" && action != "rekey" {
+		return opts, errors.New("--no-tpm is only valid with `init` and `rekey`")
+	}
+	_ = identitySet
 	if tableSet && action != "list" {
 		return opts, errors.New("--table/--flat is only valid with `list`")
 	}
@@ -673,31 +768,31 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		return opts, errors.New("--table and --json cannot be combined")
 	}
 	if fullSet && (kind != vault.KindPassword || action != "get") {
-		return opts, errors.New("--full is only valid with `secy password get`")
+		return opts, errors.New("--full is only valid with `besa password get`")
 	}
 	if fullSet && (opts.jsonOut || fieldSet) {
 		return opts, errors.New("--full cannot be combined with --json or --field")
 	}
 	if onlySet && action != "show" {
-		return opts, errors.New("--only is only valid with `secy password show`")
+		return opts, errors.New("--only is only valid with `besa password show`")
 	}
 	if onlySet && fieldSet {
 		return opts, errors.New("--only cannot be combined with --field")
 	}
 	if fieldSet && (kind != vault.KindPassword || (action != "get" && action != "show")) {
-		return opts, errors.New("--field is only valid with `secy password get` and `show`")
+		return opts, errors.New("--field is only valid with `besa password get` and `show`")
 	}
 	if fieldSet && opts.jsonOut {
 		return opts, errors.New("--field cannot be combined with --json")
 	}
 	if clipSet && (kind != vault.KindPassword || (action != "get" && action != "show" && action != "generate")) {
-		return opts, errors.New("--clip is only valid with `secy password get`, `show`, and `generate`")
+		return opts, errors.New("--clip is only valid with `besa password get`, `show`, and `generate`")
 	}
 	if clipSet && outputSet {
 		return opts, errors.New("--clip cannot be combined with --output")
 	}
 	if (lengthSet || noSymbolsSet) && action != "generate" {
-		return opts, errors.New("--length and --no-symbols are only valid with `secy password generate`")
+		return opts, errors.New("--length and --no-symbols are only valid with `besa password generate`")
 	}
 	if replaceSet && action != "add" && action != "restore" && action != "generate" && action != "mv" && action != "cp" {
 		return opts, fmt.Errorf("--replace is not valid with `%s`", action)
@@ -736,11 +831,11 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		}
 	case "add":
 		if aliasUsed == "import" && !inputSet {
-			return opts, fmt.Errorf("`secy %s import` requires --input FILE", kind)
+			return opts, fmt.Errorf("`besa %s import` requires --input FILE", kind)
 		}
 		if kind == vault.KindPasskey {
 			if !inputSet {
-				return opts, errors.New("`secy passkey add` requires --input FILE")
+				return opts, errors.New("`besa passkey add` requires --input FILE")
 			}
 			if len(positionals) > 0 {
 				return opts, fmt.Errorf("unexpected positional argument %q with --input", positionals[0])
@@ -755,19 +850,19 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 				}
 			} else {
 				if len(positionals) != 1 {
-					return opts, errors.New("`secy password add` requires a password PATH (or --input FILE)")
+					return opts, errors.New("`besa password add` requires a password PATH (or --input FILE)")
 				}
 				opts.selector = positionals[0]
 			}
 		}
 	case "get", "show", "edit", "delete", "find":
 		if len(positionals) != 1 {
-			return opts, fmt.Errorf("`secy %s %s` requires exactly one argument", kind, action)
+			return opts, fmt.Errorf("`besa %s %s` requires exactly one argument", kind, action)
 		}
 		opts.selector = positionals[0]
 	case "generate":
 		if len(positionals) < 1 || len(positionals) > 2 {
-			return opts, errors.New("`secy password generate` requires PATH [LENGTH]")
+			return opts, errors.New("`besa password generate` requires PATH [LENGTH]")
 		}
 		opts.selector = positionals[0]
 		if len(positionals) == 2 {
@@ -782,31 +877,55 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		}
 	case "mv", "cp":
 		if len(positionals) != 2 {
-			return opts, fmt.Errorf("`secy %s %s` requires SRC and DST", kind, action)
+			return opts, fmt.Errorf("`besa %s %s` requires SRC and DST", kind, action)
 		}
 		opts.selector = positionals[0]
 		opts.target = positionals[1]
 	case "level":
 		if len(positionals) != 2 {
-			return opts, fmt.Errorf("`secy %s level` requires SELECTOR and LEVEL (0, 1, or 2)", kind)
+			return opts, fmt.Errorf("`besa %s level` requires SELECTOR and LEVEL (0, 1, 2, or 3)", kind)
 		}
 		opts.selector = positionals[0]
 		opts.target = positionals[1]
+	case "recipients":
+		switch len(positionals) {
+		case 0:
+			opts.selector = "list"
+		case 1:
+			if positionals[0] != "list" && positionals[0] != "ls" {
+				return opts, fmt.Errorf("`besa %s recipients %s` requires a recipient or selector argument", kind, positionals[0])
+			}
+			opts.selector = positionals[0]
+		case 2:
+			opts.selector = positionals[0]
+			opts.target = positionals[1]
+		default:
+			return opts, fmt.Errorf("unexpected positional argument %q for `recipients`", positionals[2])
+		}
+	case "enroll":
+		if len(positionals) > 0 {
+			return opts, fmt.Errorf("unexpected positional argument %q for `enroll`", positionals[0])
+		}
+	case "merge":
+		if len(positionals) != 1 {
+			return opts, fmt.Errorf("`besa %s merge` requires OTHER_VAULT path", kind)
+		}
+		opts.selector = positionals[0]
 	case "rekey":
 		if len(positionals) != 1 {
-			return opts, fmt.Errorf("`secy %s rekey` requires target unlock mode (passphrase, tpm, or tpm+passphrase)", kind)
+			return opts, fmt.Errorf("`besa %s rekey` requires target unlock mode (passphrase, tpm, tpm+passphrase, or age)", kind)
 		}
 		opts.selector = positionals[0]
 	case "backup":
 		if !outputSet {
-			return opts, fmt.Errorf("`secy %s backup` requires --output FILE", kind)
+			return opts, fmt.Errorf("`besa %s backup` requires --output FILE", kind)
 		}
 		if len(positionals) > 0 {
 			return opts, fmt.Errorf("unexpected positional argument %q for `backup`", positionals[0])
 		}
 	case "restore":
 		if !inputSet {
-			return opts, fmt.Errorf("`secy %s restore` requires --input FILE", kind)
+			return opts, fmt.Errorf("`besa %s restore` requires --input FILE", kind)
 		}
 		if opts.inputPath == "-" {
 			return opts, errors.New("`restore` requires a backup file path, not `-`")
@@ -820,15 +939,15 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 }
 
 func printRootHelp(w io.Writer) {
-	fmt.Fprintln(w, "secy - software FIDO2 authenticator and encrypted credential manager for Linux")
+	fmt.Fprintln(w, "besa - software FIDO2 authenticator and encrypted credential manager for Linux")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "USAGE")
-	fmt.Fprintln(w, "  secy password|pw <action> [OPTIONS] [ARGS]")
-	fmt.Fprintln(w, "  secy passkey|pk  <action> [OPTIONS] [ARGS]")
-	fmt.Fprintln(w, "  secy serve       [DAEMON FLAGS]")
-	fmt.Fprintln(w, "  secy tpm-selftest")
-	fmt.Fprintln(w, "  secy version")
-	fmt.Fprintln(w, "  secy help")
+	fmt.Fprintln(w, "  besa password|pw <action> [OPTIONS] [ARGS]")
+	fmt.Fprintln(w, "  besa passkey|pk  <action> [OPTIONS] [ARGS]")
+	fmt.Fprintln(w, "  besa serve       [DAEMON FLAGS]")
+	fmt.Fprintln(w, "  besa tpm-selftest")
+	fmt.Fprintln(w, "  besa version")
+	fmt.Fprintln(w, "  besa help")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "SHARED CREDENTIAL ACTIONS (identical for `password`/`pw` and `passkey`/`pk`)")
 	for _, a := range credentialActions {
@@ -845,18 +964,19 @@ func printRootHelp(w io.Writer) {
 	fmt.Fprintf(w, "  password:  %s\n", vault.DefaultPathFor(vault.KindPassword))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "AUTHENTICATION LEVELS (per-entry, set via --level or `level`)")
-	fmt.Fprintln(w, "  0  TPM only (default; no interactive prompt, ideal for API keys)")
-	fmt.Fprintln(w, "  1  TPM + PAM/Polkit (gaze, fingerprint, or login password)")
+	fmt.Fprintln(w, "  0  TPM only (default; instant unlock)")
+	fmt.Fprintln(w, "  1  PolicySigned TPM + PAM/Polkit (gaze, fingerprint, or login password)")
 	fmt.Fprintln(w, "  2  TPM + PAM/Polkit + per-entry passphrase")
+	fmt.Fprintln(w, "  3  YubiKey-only PQ age (no TPM; physical YubiKey required)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Options must precede positional arguments. Stdout carries payload only.")
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Run `secy password --help`, `secy passkey --help`, or `secy serve --help` for details.")
+	fmt.Fprintln(w, "Run `besa password --help`, `besa passkey --help`, or `besa serve --help` for details.")
 }
 
 func printGroupHelp(w io.Writer, kind vault.Kind) {
-	fmt.Fprintf(w, "secy %s - manage encrypted %s records\n\n", kind, kind)
-	fmt.Fprintf(w, "USAGE\n  secy %s <action> [OPTIONS] [ARGS]\n\n", kind)
+	fmt.Fprintf(w, "besa %s - manage encrypted %s records\n\n", kind, kind)
+	fmt.Fprintf(w, "USAGE\n  besa %s <action> [OPTIONS] [ARGS]\n\n", kind)
 	fmt.Fprintln(w, "ACTIONS")
 	for _, a := range credentialActions {
 		fmt.Fprintf(w, "  %-10s %s\n", a.Name, a.Summary)
@@ -872,10 +992,16 @@ func printGroupHelp(w io.Writer, kind vault.Kind) {
 	fmt.Fprintf(w, "DEFAULT VAULT\n  %s\n\n", vault.DefaultPathFor(kind))
 	fmt.Fprintln(w, "COMMON OPTIONS (must precede positional arguments)")
 	fmt.Fprintln(w, "  --vault PATH              select a local vault file (bypasses broker)")
-	fmt.Fprintln(w, "  --socket PATH             talk to secy serve broker socket (default auto-detect /run/secy/secy.sock)")
+	fmt.Fprintln(w, "  --socket PATH             talk to besa serve broker socket (default auto-detect /run/besa/besa.sock)")
 	fmt.Fprintln(w, "  --local                   force direct local vault access instead of broker")
-	fmt.Fprintln(w, "  --unlock MODE             creation mode for `init`: tpm (default), passphrase, tpm+passphrase")
-	fmt.Fprintln(w, "  --level 0|1|2             entry security level on `add`/`generate`/`edit` (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)")
+	fmt.Fprintln(w, "  --unlock MODE             creation mode for `init`: tpm (default), age, passphrase, tpm+passphrase")
+	fmt.Fprintln(w, "  --level 0|1|2|3           entry security level on `add`/`generate`/`edit` (0=TPM, 1=TPM+PAM, 2=phrase, 3=YubiKey)")
+	fmt.Fprintln(w, "  --recipient [LBL=]REC     extra age recipient for `init`/`rekey` (repeatable, e.g. YubiKey age1tagpq1...)")
+	fmt.Fprintln(w, "  --identity FILE           age/YubiKey identity file (default: $BESA_AGE_IDENTITY or ~/.config/besa/identity.txt)")
+	fmt.Fprintln(w, "  --pcr LIST                optional TPM PCR indices for `init`/`rekey`/`enroll` (e.g. --pcr 7; off by default)")
+	fmt.Fprintln(w, "  --role ROLE               recipient role (yubikey, recovery, tpm-l0, tpm-l1)")
+	fmt.Fprintln(w, "  --label NAME              label for machine/recipient enrollment")
+	fmt.Fprintln(w, "  --no-tpm                  create/rekey age vault without sealing local TPM keys")
 	fmt.Fprintln(w, "  --passphrase-fd N         read current vault or backup passphrase from fd N")
 	fmt.Fprintln(w, "  --new-passphrase-fd N     read new passphrase for `rekey` from fd N")
 	fmt.Fprintln(w, "  --entry-passphrase-fd N   read level-2 per-entry passphrase from fd N")
@@ -904,7 +1030,7 @@ func printGroupHelp(w io.Writer, kind vault.Kind) {
 		fmt.Fprintln(w, "  --no-symbols              omit punctuation in generated passwords (`generate`)")
 	}
 	fmt.Fprintln(w)
-	fmt.Fprintf(w, "Run `secy %s <action> --help` for action-specific details.\n", kind)
+	fmt.Fprintf(w, "Run `besa %s <action> --help` for action-specific details.\n", kind)
 }
 
 func printActionHelp(w io.Writer, kind vault.Kind, spec *credentialActionSpec, aliasUsed string) {
@@ -912,7 +1038,7 @@ func printActionHelp(w io.Writer, kind vault.Kind, spec *credentialActionSpec, a
 	if aliasUsed != "" {
 		title = fmt.Sprintf("%s (alias for %s)", aliasUsed, spec.Name)
 	}
-	fmt.Fprintf(w, "secy %s %s - %s\n\n", kind, title, spec.Summary)
+	fmt.Fprintf(w, "besa %s %s - %s\n\n", kind, title, spec.Summary)
 	fmt.Fprintf(w, "USAGE\n  %s\n\n", fmt.Sprintf(spec.Usage, kind))
 	fmt.Fprintf(w, "NOTES\n  %s\n", spec.Notes)
 }

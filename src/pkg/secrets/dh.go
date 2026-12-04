@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/termworks/secy/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/harden"
 )
 
 const (

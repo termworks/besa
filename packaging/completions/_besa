@@ -1,10 +1,10 @@
-#compdef secy
+#compdef besa
 
-# zsh completion for secy
-# Install as /usr/share/zsh/site-functions/_secy
+# zsh completion for besa
+# Install as /usr/share/zsh/site-functions/_besa
 
 local -a modes uv consent top_cmds cred_actions pw_actions
-modes=(passphrase tpm tpm+passphrase)
+modes=(passphrase tpm tpm+passphrase age)
 uv=(polkit fingerprint prompt)
 consent=(pam fingerprint prompt)
 top_cmds=(
@@ -32,7 +32,10 @@ cred_actions=(
 	'mv:move or rename an entry, folder, or passkey group'
 	'move:alias for mv'
 	'rename:alias for mv'
-	'level:change entry security level (0, 1, or 2)'
+	'level:change entry security level (0, 1, 2, or 3)'
+	'recipients:list, add, or remove age recipients and audit PQ status'
+	'enroll:enroll this machine into a synced age vault'
+	'merge:merge entries and recipients from another vault'
 	'rekey:change unlock mode or master passphrase'
 	'backup:write an encrypted backup bundle'
 	'restore:validate and restore an encrypted backup bundle'
@@ -67,10 +70,16 @@ password|pw|passkey|pk)
 	local -a cred_args
 	cred_args=(
 		'--vault[path to the encrypted vault file]:vault file:_files'
-		'--socket[secy serve broker socket path]:socket:_files'
+		'--socket[besa serve broker socket path]:socket:_files'
 		'--local[force direct local vault access]'
 		'--unlock[unlock mode for init]:mode:($modes)'
-		'--level[entry security level (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)]:level:(0 1 2)'
+		'--level[entry security level (0=TPM, 1=PolicySigned TPM+PAM, 2=phrase, 3=YubiKey)]:level:(0 1 2 3)'
+		'--recipient[extra age recipient for init/rekey]:recipient:'
+		'--identity[age/YubiKey identity file]:file:_files'
+		'--pcr[optional TPM PCR indices (e.g. 7)]:pcrs:(7 0,7)'
+		'--role[recipient role]:role:(yubikey recovery tpm-l0 tpm-l1)'
+		'--label[machine or recipient label]:label:'
+		'--no-tpm[create/rekey age vault without local TPM keys]'
 		'--passphrase-fd[read vault or backup passphrase from fd]:fd:(0)'
 		'--new-passphrase-fd[read new passphrase for rekey from fd]:fd:(0)'
 		'--entry-passphrase-fd[read level-2 entry passphrase from fd]:fd:(0)'
@@ -121,7 +130,7 @@ serve)
 		'-passphrase-fd[read the vault passphrase from this file descriptor]:fd:(0)' \
 		'-v[log every CTAPHID frame]' \
 		'-secrets=-[expose password vault over org.freedesktop.secrets (default true)]::bool:(true false)' \
-		'-broker[enable Unix socket broker on /run/secy/secy.sock]' \
+		'-broker[enable Unix socket broker on /run/besa/besa.sock]' \
 		'-broker-socket[Unix socket path for broker mode]:socket:_files' \
 		'-broker-user[login user authorized for broker SO_PEERCRED and fprintd]:user:_users' \
 		'-no-uhid[run broker without opening /dev/uhid]' \
@@ -149,7 +158,7 @@ _arguments -S \
 	'-tpm-selftest[seal and unseal a test secret, then exit]' \
 	'-v[log every CTAPHID frame]' \
 	'-secrets=-[expose password vault over org.freedesktop.secrets (default true)]::bool:(true false)' \
-	'-broker[enable Unix socket broker on /run/secy/secy.sock]' \
+	'-broker[enable Unix socket broker on /run/besa/besa.sock]' \
 	'-broker-socket[Unix socket path for broker mode]:socket:_files' \
 	'-broker-user[login user authorized for broker SO_PEERCRED and fprintd]:user:_users' \
 	'-no-uhid[run broker without opening /dev/uhid]' \

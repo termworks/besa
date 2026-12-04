@@ -1,5 +1,5 @@
 {
-  description = "secy software FIDO2 authenticator for Linux";
+  description = "besa software FIDO2 authenticator, PQ age vault, and secret manager for Linux";
 
   nixConfig = {
     extra-substituters = [ "https://cache.bresilla.com/bresilla" ];
@@ -20,11 +20,11 @@
         { pkgs, ... }:
         {
           imports = [ ./nix/module.nix ];
-          services.secy.package = pkgs.lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.secy;
+          services.besa.package = pkgs.lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.besa;
         };
     in
     {
-      nixosModules.secy = nixosModule;
+      nixosModules.besa = nixosModule;
       nixosModules.default = nixosModule;
     }
     // flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
@@ -42,11 +42,11 @@
             "${builtins.substring 0 4 self.lastModifiedDate}-${builtins.substring 4 2 self.lastModifiedDate}-${builtins.substring 6 2 self.lastModifiedDate}"
           else
             null;
-        secy = buildGoModule {
-          pname = "secy";
+        besa = buildGoModule {
+          pname = "besa";
           inherit version;
           src = lib.cleanSource ./.;
-          vendorHash = "sha256-xWGXWmJAtlx+bx90iV9KlvesLQ9GAbtVpFrBGf745Es=";
+          vendorHash = "sha256-eWTKCIQOoMQqzETCB/SLkoWfrWkyLIdAkWW+p0JWgwo=";
           subPackages = [ "src" ];
           env.CGO_ENABLED = "0";
           ldflags =
@@ -66,49 +66,49 @@
             ];
           doCheck = false;
           postInstall = ''
-            mv "$out/bin/src" "$out/bin/secy"
-            install -Dm644 packaging/secy.1 "$out/share/man/man1/secy.1"
-            install -Dm644 packaging/completions/secy.bash "$out/share/bash-completion/completions/secy"
-            install -Dm644 packaging/completions/_secy "$out/share/zsh/site-functions/_secy"
-            install -Dm644 packaging/completions/secy.fish "$out/share/fish/vendor_completions.d/secy.fish"
-            install -Dm644 packaging/secy.service "$out/lib/systemd/user/secy.service"
-            substituteInPlace "$out/lib/systemd/user/secy.service" \
-              --replace-fail "%h/.local/bin/secy" "$out/bin/secy"
+            mv "$out/bin/src" "$out/bin/besa"
+            install -Dm644 packaging/besa.1 "$out/share/man/man1/besa.1"
+            install -Dm644 packaging/completions/besa.bash "$out/share/bash-completion/completions/besa"
+            install -Dm644 packaging/completions/_besa "$out/share/zsh/site-functions/_besa"
+            install -Dm644 packaging/completions/besa.fish "$out/share/fish/vendor_completions.d/besa.fish"
+            install -Dm644 packaging/besa.service "$out/lib/systemd/user/besa.service"
+            substituteInPlace "$out/lib/systemd/user/besa.service" \
+              --replace-fail "%h/.local/bin/besa" "$out/bin/besa"
             install -Dm644 packaging/70-uhid-uaccess.rules "$out/lib/udev/rules.d/70-uhid-uaccess.rules"
             install -Dm644 packaging/70-tpmrm-uaccess.rules "$out/lib/udev/rules.d/70-tpmrm-uaccess.rules"
-            install -Dm644 packaging/com.termworks.secy.policy "$out/share/polkit-1/actions/com.termworks.secy.policy"
+            install -Dm644 packaging/com.termworks.besa.policy "$out/share/polkit-1/actions/com.termworks.besa.policy"
           '';
           doInstallCheck = true;
           nativeInstallCheckInputs = [ pkgs.binutils ];
           installCheckPhase = ''
             runHook preInstallCheck
-            "$out/bin/secy" version | grep -q "^secy v${version} "
-            "$out/bin/secy" -version | grep -q "^secy v${version} "
-            "$out/bin/secy" help 2>&1 | grep -q "password"
-            "$out/bin/secy" help 2>&1 | grep -q "passkey"
-            "$out/bin/secy" serve -h 2>&1 | grep -q -- "-vault"
-            if readelf -l "$out/bin/secy" | grep -q 'program interpreter'; then
-              echo "error: secy requests a dynamic loader" >&2
+            "$out/bin/besa" version | grep -q "^besa v${version} "
+            "$out/bin/besa" -version | grep -q "^besa v${version} "
+            "$out/bin/besa" help 2>&1 | grep -q "password"
+            "$out/bin/besa" help 2>&1 | grep -q "passkey"
+            "$out/bin/besa" serve -h 2>&1 | grep -q -- "-vault"
+            if readelf -l "$out/bin/besa" | grep -q 'program interpreter'; then
+              echo "error: besa requests a dynamic loader" >&2
               exit 1
             fi
-            if readelf -d "$out/bin/secy" 2>/dev/null | grep -q NEEDED; then
-              echo "error: secy has dynamic dependencies" >&2
+            if readelf -d "$out/bin/besa" 2>/dev/null | grep -q NEEDED; then
+              echo "error: besa has dynamic dependencies" >&2
               exit 1
             fi
             runHook postInstallCheck
           '';
           meta = {
-            description = "Software FIDO2 authenticator for Linux";
-            homepage = "https://github.com/termworks/secy";
+            description = "Post-quantum age, TPM 2.0, and FIDO2 credential manager for Linux";
+            homepage = "https://github.com/termworks/besa";
             license = lib.licenses.mit;
-            mainProgram = "secy";
+            mainProgram = "besa";
             platforms = lib.platforms.linux;
           };
         };
-        secyApp = {
+        besaApp = {
           type = "app";
-          program = "${secy}/bin/secy";
-          meta.description = "Run secy";
+          program = "${besa}/bin/besa";
+          meta.description = "Run besa";
         };
         buildTools = [
           goToolchain
@@ -123,14 +123,14 @@
       in
       {
         packages = {
-          inherit secy;
-          default = secy;
+          inherit besa;
+          default = besa;
         };
         apps = {
-          secy = secyApp;
-          default = secyApp;
+          besa = besaApp;
+          default = besaApp;
         };
-        checks = { inherit secy; };
+        checks = { inherit besa; };
 
         devShells.ci = pkgs.mkShell {
           packages = buildTools;

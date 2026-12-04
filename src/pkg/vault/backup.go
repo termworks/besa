@@ -13,10 +13,11 @@ import (
 )
 
 const (
-	backupFormat     = "secy-backup"
-	backupVersion    = 1
-	MaxBackupBytes   = 32 << 20
-	txJournalVersion = 1
+	backupFormat       = "besa-backup"
+	legacyBackupFormat = "secy-backup"
+	backupVersion      = 1
+	MaxBackupBytes     = 32 << 20
+	txJournalVersion   = 1
 )
 
 var txFailHook func(step string) error
@@ -329,7 +330,7 @@ func ParseBackupBytes(raw []byte, expectedKind Kind) (*DecodedBackup, error) {
 	if err := DecodeStrictJSON(raw, &bundle); err != nil {
 		return nil, fmt.Errorf("invalid backup bundle: %w", err)
 	}
-	if bundle.Format != backupFormat {
+	if bundle.Format != backupFormat && bundle.Format != legacyBackupFormat {
 		return nil, fmt.Errorf("unexpected backup format %q (want %q)", bundle.Format, backupFormat)
 	}
 	if bundle.Version != backupVersion {

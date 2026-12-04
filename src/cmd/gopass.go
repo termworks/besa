@@ -13,9 +13,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/harden"
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 const clipboardClearDelay = 45 * time.Second
@@ -75,7 +75,7 @@ func openSecretInEditor(initial []byte) ([]byte, bool, error) {
 	if fi, err := os.Stat(baseDir); err != nil || !fi.IsDir() {
 		baseDir = os.TempDir()
 	}
-	tmpDir, err := os.MkdirTemp(baseDir, "secy-edit-*")
+	tmpDir, err := os.MkdirTemp(baseDir, "besa-edit-*")
 	if err != nil {
 		return nil, false, fmt.Errorf("creating secure temp directory: %w", err)
 	}
@@ -194,7 +194,7 @@ func (s *credentialService) showPassword(opts credentialCmdOpts) error {
 		}
 	}
 
-	v, err := s.openExistingVault(vault.KindPassword, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(vault.KindPassword, opts)
 	if err != nil {
 		return err
 	}
@@ -206,24 +206,20 @@ func (s *credentialService) showPassword(opts credentialCmdOpts) error {
 	}
 	defer harden.Zero(rec.Password)
 
-	if rec.Level >= vault.LevelTPMPAM {
+	if rec.Level >= vault.LevelTPMPAM && rec.Level < vault.LevelYubiKey {
 		if err := s.requireAuth(fmt.Sprintf("Retrieve password %q", ui.SanitizeTerminalText(rec.Name))); err != nil {
 			return err
 		}
 	}
-	if rec.Level == vault.LevelTPMPAMPhrase {
-		entryPass, err := s.readEntryPassphrase(opts.entryPassFD, false, rec.Name)
-		if err != nil {
-			return err
-		}
-		defer harden.Zero(entryPass)
-		unwrapped, err := vault.UnsealEntrySecret(vault.KindPassword, rec.Name, entryPass, rec.LockedSecret)
-		if err != nil {
-			return err
-		}
-		rec.Password = unwrapped
-		defer harden.Zero(unwrapped)
+	unwrapped, ep, err := s.unsealPasswordByLevel(v, &rec, opts)
+	if len(ep) > 0 {
+		defer harden.Zero(ep)
 	}
+	if err != nil {
+		return err
+	}
+	rec.Password = unwrapped
+	defer harden.Zero(unwrapped)
 
 	var payload []byte
 	switch {
@@ -272,7 +268,7 @@ func (s *credentialService) editPassword(opts credentialCmdOpts) error {
 		return err
 	}
 
-	v, err := s.openExistingVault(vault.KindPassword, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(vault.KindPassword, opts)
 	if err != nil {
 		return err
 	}
@@ -287,25 +283,21 @@ func (s *credentialService) editPassword(opts credentialCmdOpts) error {
 		exists = true
 		rec = existing
 		defer harden.Zero(rec.Password)
-		if rec.Level >= vault.LevelTPMPAM {
+		if rec.Level >= vault.LevelTPMPAM && rec.Level < vault.LevelYubiKey {
 			if err := s.requireAuth(fmt.Sprintf("Edit password %q", ui.SanitizeTerminalText(rec.Name))); err != nil {
 				return err
 			}
 		}
-		if rec.Level == vault.LevelTPMPAMPhrase {
-			ep, err := s.readEntryPassphrase(opts.entryPassFD, false, rec.Name)
-			if err != nil {
-				return err
-			}
+		unwrapped, ep, err := s.unsealPasswordByLevel(v, &rec, opts)
+		if len(ep) > 0 {
 			entryPass = ep
 			defer harden.Zero(entryPass)
-			unwrapped, err := vault.UnsealEntrySecret(vault.KindPassword, rec.Name, entryPass, rec.LockedSecret)
-			if err != nil {
-				return err
-			}
-			rec.Password = unwrapped
-			defer harden.Zero(unwrapped)
 		}
+		if err != nil {
+			return err
+		}
+		rec.Password = unwrapped
+		defer harden.Zero(unwrapped)
 	} else {
 		rec = vault.PasswordRecord{
 			Name:  name,
@@ -344,22 +336,12 @@ func (s *credentialService) editPassword(opts credentialCmdOpts) error {
 	rec.LockedSecret = nil
 	vault.SyncMetadataFromBody(&rec)
 
-	if rec.Level == vault.LevelTPMPAMPhrase {
-		if len(entryPass) == 0 {
-			ep, err := s.readEntryPassphrase(opts.entryPassFD, true, rec.Name)
-			if err != nil {
-				return err
-			}
-			entryPass = ep
-			defer harden.Zero(entryPass)
-		}
-		locked, err := vault.SealEntrySecret(vault.KindPassword, rec.Name, entryPass, rec.Password)
-		if err != nil {
-			return err
-		}
-		harden.Zero(rec.Password)
-		rec.Password = nil
-		rec.LockedSecret = locked
+	ep2, err := s.sealPasswordByLevel(v, &rec, clean, opts, entryPass)
+	if len(ep2) > 0 && len(entryPass) == 0 {
+		defer harden.Zero(ep2)
+	}
+	if err != nil {
+		return err
 	}
 
 	if err := v.AddPassword(rec, exists); err != nil {
@@ -376,7 +358,7 @@ func (s *credentialService) generatePassword(opts credentialCmdOpts) error {
 		return err
 	}
 
-	v, err := s.openExistingVault(vault.KindPassword, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(vault.KindPassword, opts)
 	if err != nil {
 		return err
 	}
@@ -394,25 +376,21 @@ func (s *credentialService) generatePassword(opts credentialCmdOpts) error {
 		exists = true
 		rec = existing
 		defer harden.Zero(rec.Password)
-		if rec.Level >= vault.LevelTPMPAM {
+		if rec.Level >= vault.LevelTPMPAM && rec.Level < vault.LevelYubiKey {
 			if err := s.requireAuth(fmt.Sprintf("Replace password %q", ui.SanitizeTerminalText(rec.Name))); err != nil {
 				return err
 			}
 		}
-		if rec.Level == vault.LevelTPMPAMPhrase {
-			ep, err := s.readEntryPassphrase(opts.entryPassFD, false, rec.Name)
-			if err != nil {
-				return err
-			}
+		unwrapped, ep, err := s.unsealPasswordByLevel(v, &rec, opts)
+		if len(ep) > 0 {
 			entryPass = ep
 			defer harden.Zero(entryPass)
-			unwrapped, err := vault.UnsealEntrySecret(vault.KindPassword, rec.Name, entryPass, rec.LockedSecret)
-			if err != nil {
-				return err
-			}
-			rec.Password = unwrapped
-			defer harden.Zero(unwrapped)
 		}
+		if err != nil {
+			return err
+		}
+		rec.Password = unwrapped
+		defer harden.Zero(unwrapped)
 	} else {
 		rec = vault.PasswordRecord{
 			Name:     name,
@@ -431,29 +409,19 @@ func (s *credentialService) generatePassword(opts credentialCmdOpts) error {
 	}
 	defer harden.Zero(pw)
 
+	var newBody []byte
 	if exists && len(rec.Password) > 0 {
-		rec.Password = vault.ReplaceFirstLine(rec.Password, pw)
+		newBody = vault.ReplaceFirstLine(rec.Password, pw)
 	} else {
-		rec.Password = append([]byte(nil), pw...)
+		newBody = append([]byte(nil), pw...)
 	}
-	rec.LockedSecret = nil
-
-	if rec.Level == vault.LevelTPMPAMPhrase {
-		if len(entryPass) == 0 {
-			ep, err := s.readEntryPassphrase(opts.entryPassFD, true, rec.Name)
-			if err != nil {
-				return err
-			}
-			entryPass = ep
-			defer harden.Zero(entryPass)
-		}
-		locked, err := vault.SealEntrySecret(vault.KindPassword, rec.Name, entryPass, rec.Password)
-		if err != nil {
-			return err
-		}
-		harden.Zero(rec.Password)
-		rec.Password = nil
-		rec.LockedSecret = locked
+	defer harden.Zero(newBody)
+	ep2, err := s.sealPasswordByLevel(v, &rec, newBody, opts, entryPass)
+	if len(ep2) > 0 && len(entryPass) == 0 {
+		defer harden.Zero(ep2)
+	}
+	if err != nil {
+		return err
 	}
 
 	if err := v.AddPassword(rec, exists); err != nil {
@@ -486,7 +454,7 @@ func (s *credentialService) copyPassword(opts credentialCmdOpts) error {
 		return errors.New("source and destination are identical")
 	}
 
-	v, err := s.openExistingVault(vault.KindPassword, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(vault.KindPassword, opts)
 	if err != nil {
 		return err
 	}
@@ -549,7 +517,7 @@ func (s *credentialService) copyPassword(opts credentialCmdOpts) error {
 func (s *credentialService) moveRecords(kind vault.Kind, opts credentialCmdOpts) error {
 	s.harden(opts.mlock)
 
-	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(kind, opts)
 	if err != nil {
 		return err
 	}
@@ -704,7 +672,7 @@ func (s *credentialService) findRecords(kind vault.Kind, opts credentialCmdOpts)
 		return errors.New("search query must not be empty")
 	}
 
-	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(kind, opts)
 	if err != nil {
 		return err
 	}
@@ -786,7 +754,7 @@ func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOp
 		return err
 	}
 
-	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(kind, opts)
 	if err != nil {
 		return err
 	}
@@ -813,44 +781,29 @@ func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOp
 			}
 		}
 
-		plain := rec.Password
-		if rec.Level == vault.LevelTPMPAMPhrase {
-			ep, err := s.readEntryPassphrase(opts.entryPassFD, false, rec.Name)
-			if err != nil {
-				return err
-			}
+		plain, ep, err := s.unsealPasswordByLevel(v, &rec, opts)
+		if len(ep) > 0 {
 			defer harden.Zero(ep)
-			unwrapped, err := vault.UnsealEntrySecret(vault.KindPassword, rec.Name, ep, rec.LockedSecret)
-			if err != nil {
-				return err
-			}
-			defer harden.Zero(unwrapped)
-			plain = unwrapped
 		}
+		if err != nil {
+			return err
+		}
+		defer harden.Zero(plain)
 
-		var newLocked []byte
-		if targetLevel == vault.LevelTPMPAMPhrase {
-			ep, err := s.readEntryPassphrase(opts.entryPassFD, true, rec.Name)
-			if err != nil {
-				return err
-			}
-			defer harden.Zero(ep)
-			locked, err := vault.SealEntrySecret(vault.KindPassword, rec.Name, ep, plain)
-			if err != nil {
-				return err
-			}
-			newLocked = locked
+		updatedRec := rec
+		updatedRec.Level = targetLevel
+		epNew, err := s.sealPasswordByLevel(v, &updatedRec, plain, opts, nil)
+		if len(epNew) > 0 {
+			defer harden.Zero(epNew)
+		}
+		if err != nil {
+			return err
 		}
 
 		if _, err := v.UpdatePassword(name, func(r *vault.PasswordRecord) error {
-			r.Level = targetLevel
-			if targetLevel == vault.LevelTPMPAMPhrase {
-				r.Password = nil
-				r.LockedSecret = newLocked
-			} else {
-				r.Password = append([]byte(nil), plain...)
-				r.LockedSecret = nil
-			}
+			r.Level = updatedRec.Level
+			r.Password = updatedRec.Password
+			r.LockedSecret = updatedRec.LockedSecret
 			return nil
 		}); err != nil {
 			return err
@@ -882,44 +835,29 @@ func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOp
 			}
 		}
 
-		plainKey := cred.PrivateKey
-		if cred.Level == vault.LevelTPMPAMPhrase {
-			ep, err := s.readEntryPassphrase(opts.entryPassFD, false, cred.RPID)
-			if err != nil {
-				return err
-			}
+		plainKey, ep, err := s.unsealPasskeyByLevel(v, &cred, opts)
+		if len(ep) > 0 {
 			defer harden.Zero(ep)
-			unwrapped, err := vault.UnsealEntrySecret(vault.KindPasskey, vault.PasskeyEntryIdentity(cred.ID), ep, cred.LockedSecret)
-			if err != nil {
-				return err
-			}
-			defer harden.Zero(unwrapped)
-			plainKey = unwrapped
 		}
+		if err != nil {
+			return err
+		}
+		defer harden.Zero(plainKey)
 
-		var newLocked []byte
-		if targetLevel == vault.LevelTPMPAMPhrase {
-			ep, err := s.readEntryPassphrase(opts.entryPassFD, true, cred.RPID)
-			if err != nil {
-				return err
-			}
-			defer harden.Zero(ep)
-			locked, err := vault.SealEntrySecret(vault.KindPasskey, vault.PasskeyEntryIdentity(cred.ID), ep, plainKey)
-			if err != nil {
-				return err
-			}
-			newLocked = locked
+		updatedCred := cred
+		updatedCred.Level = targetLevel
+		epNew, err := s.sealPasskeyByLevel(v, &updatedCred, plainKey, opts, nil)
+		if len(epNew) > 0 {
+			defer harden.Zero(epNew)
+		}
+		if err != nil {
+			return err
 		}
 
 		if _, err := v.UpdatePasskey(cred.ID, func(c *vault.StoredCredential) error {
-			c.Level = targetLevel
-			if targetLevel == vault.LevelTPMPAMPhrase {
-				c.PrivateKey = nil
-				c.LockedSecret = newLocked
-			} else {
-				c.PrivateKey = append([]byte(nil), plainKey...)
-				c.LockedSecret = nil
-			}
+			c.Level = updatedCred.Level
+			c.PrivateKey = updatedCred.PrivateKey
+			c.LockedSecret = updatedCred.LockedSecret
 			return nil
 		}); err != nil {
 			return err

@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/termworks/secy/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/ui"
 )
 
 type treeEntry struct {

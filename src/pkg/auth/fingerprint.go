@@ -8,7 +8,7 @@ import (
 
 	"github.com/godbus/dbus/v5"
 
-	"github.com/termworks/secy/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/ui"
 )
 
 const (
