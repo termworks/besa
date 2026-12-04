@@ -28,6 +28,8 @@ complete -c secy -n "__fish_seen_subcommand_from password passkey; and not __fis
 
 # Shared credential action flags
 complete -c secy -n "__fish_seen_subcommand_from password passkey" -l vault -r -d "Path to the encrypted vault file"
+complete -c secy -n "__fish_seen_subcommand_from password passkey" -l socket -r -d "Secy broker Unix socket path"
+complete -c secy -n "__fish_seen_subcommand_from password passkey" -l local -d "Force direct local vault access"
 complete -c secy -n "__fish_seen_subcommand_from password passkey" -l unlock -x -a "passphrase tpm tpm+passphrase" -d "Unlock mode for init"
 complete -c secy -n "__fish_seen_subcommand_from password passkey" -l passphrase-fd -x -a "0" -d "Read vault or backup passphrase from fd"
 complete -c secy -n "__fish_seen_subcommand_from password passkey" -l new-passphrase-fd -x -a "0" -d "Read new passphrase for rekey from fd"
@@ -45,6 +47,7 @@ complete -c secy -n "__fish_seen_subcommand_from password; and __fish_seen_subco
 
 # Serve and legacy single-dash flags
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o vault -r -d "Path to the encrypted vault file"
+complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o password-vault -r -d "Path to the encrypted password vault file (broker mode)"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o unlock -x -a "passphrase tpm tpm+passphrase" -d "Unlock mode for a new vault"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o rekey -x -a "passphrase tpm tpm+passphrase" -d "Re-encrypt an existing passkey vault, then exit"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o uv -x -a "fingerprint prompt" -d "User verification method"
@@ -59,5 +62,9 @@ complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o passph
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o new-passphrase-fd -x -a "0" -d "Read the new passphrase for -rekey from this fd"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o tpm-selftest -d "Seal and unseal a test secret, then exit"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o v -d "Log every CTAPHID frame"
+complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o broker -d "Enable Unix socket broker on /run/secy/secy.sock"
+complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o broker-socket -r -d "Unix socket path for broker mode"
+complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o broker-user -x -d "Login user authorized for broker SO_PEERCRED and fprintd"
+complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o no-uhid -d "Run broker without opening /dev/uhid"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o version -d "Print version, commit hash and commit date, then exit"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o h -d "Print flag defaults and exit"

@@ -56,7 +56,14 @@ func (b *systemFprintBus) getNameOwner(name string) (string, error) {
 	var owner string
 	obj := b.conn.Object(dbusService, dbusPath)
 	if err := obj.Call(dbusIface+".GetNameOwner", 0, name).Store(&owner); err != nil {
-		return "", fmt.Errorf("%w: resolving %s owner: %v", errNoFingerprintHardware, name, err)
+		// fprintd is D-Bus activated and exits when idle; wake it before pinning its unique owner.
+		var started uint32
+		if startErr := obj.Call(dbusIface+".StartServiceByName", 0, name, uint32(0)).Store(&started); startErr != nil {
+			return "", fmt.Errorf("%w: activating %s: %v", errNoFingerprintHardware, name, startErr)
+		}
+		if err := obj.Call(dbusIface+".GetNameOwner", 0, name).Store(&owner); err != nil {
+			return "", fmt.Errorf("%w: resolving %s owner: %v", errNoFingerprintHardware, name, err)
+		}
 	}
 	if owner == "" {
 		return "", fmt.Errorf("%w: empty owner for %s", errNoFingerprintHardware, name)
@@ -144,7 +151,14 @@ func newFingerprintVerifier(logf func(string, ...any)) (*fingerprintVerifier, er
 	if err != nil {
 		return nil, err
 	}
-	return newFingerprintVerifierWithBus(u.Username, logf, openSystemFprintBus, true)
+	return newFingerprintVerifierForUser(u.Username, logf)
+}
+
+func newFingerprintVerifierForUser(username string, logf func(string, ...any)) (*fingerprintVerifier, error) {
+	if username == "" {
+		return nil, errors.New("fingerprint username must not be empty")
+	}
+	return newFingerprintVerifierWithBus(username, logf, openSystemFprintBus, true)
 }
 
 func newFingerprintVerifierWithBus(username string, logf func(string, ...any), openBus func() (fprintBus, error), sendNotify bool) (*fingerprintVerifier, error) {

@@ -1,0 +1,2 @@
+# Grant /dev/uhid to the dedicated secy broker group instead of the login user.
+KERNEL=="uhid", SUBSYSTEM=="misc", GROUP="secy", MODE="0660"

@@ -83,14 +83,15 @@ func (p ttyPrompter) readLinePrompt(prompt string) (string, error) {
 }
 
 type credentialService struct {
-	stdin      io.Reader
-	stdout     io.Writer
-	stderr     io.Writer
-	prompter   secretPrompter
-	verifier   biometricVerifier
-	openAuth   func() (biometricVerifier, error)
-	fdOpener   func(fd int) (io.ReadCloser, bool, error)
-	skipHarden bool
+	stdin         io.Reader
+	stdout        io.Writer
+	stderr        io.Writer
+	prompter      secretPrompter
+	verifier      biometricVerifier
+	openAuth      func() (biometricVerifier, error)
+	fdOpener      func(fd int) (io.ReadCloser, bool, error)
+	defaultSocket string
+	skipHarden    bool
 }
 
 func newDefaultCredentialService() *credentialService {
@@ -774,6 +775,55 @@ func (s *credentialService) rekeyVault(kind vaultKind, opts credentialCmdOpts) e
 	return nil
 }
 
+func (s *credentialService) backupVaultBytes(kind vaultKind, opts credentialCmdOpts) ([]byte, unlockMode, error) {
+	s.harden(opts.mlock)
+	canonical, err := canonicalVaultPath(opts.vaultPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	if _, err := os.Stat(canonical); errors.Is(err, os.ErrNotExist) {
+		return nil, 0, fmt.Errorf("%s vault does not exist at %s", kind, canonical)
+	} else if err != nil {
+		return nil, 0, err
+	}
+
+	if err := s.requireAuth(fmt.Sprintf("Back up %s vault", kind)); err != nil {
+		return nil, 0, err
+	}
+
+	v, err := s.openExistingVault(kind, canonical, opts.passFD)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer v.close()
+
+	var (
+		bundleBytes []byte
+		mode        unlockMode
+	)
+	err = v.withExclusiveTx(func() error {
+		vaultBytes, rErr := os.ReadFile(canonical)
+		if rErr != nil {
+			return fmt.Errorf("reading live vault for backup: %w", rErr)
+		}
+		m, hErr := parseVaultHeaderBytes(vaultBytes)
+		if hErr != nil {
+			return hErr
+		}
+		mode = m
+		var tpmBlob []byte
+		if mode.needsTPM() {
+			tpmBlob, rErr = os.ReadFile(tpmBlobPath(canonical))
+			if rErr != nil {
+				return fmt.Errorf("reading TPM blob for backup: %w", rErr)
+			}
+		}
+		bundleBytes, rErr = buildVaultBackupBytes(kind, mode, vaultBytes, tpmBlob)
+		return rErr
+	})
+	return bundleBytes, mode, err
+}
+
 func (s *credentialService) backupVault(kind vaultKind, opts credentialCmdOpts) error {
 	s.harden(opts.mlock)
 	canonical, err := canonicalVaultPath(opts.vaultPath)
@@ -789,28 +839,14 @@ func (s *credentialService) backupVault(kind vaultKind, opts credentialCmdOpts) 
 		return err
 	}
 
-	if err := s.requireAuth(fmt.Sprintf("Back up %s vault", kind)); err != nil {
-		return err
-	}
-
-	v, err := s.openExistingVault(kind, canonical, opts.passFD)
+	bundleBytes, mode, err := s.backupVaultBytes(kind, opts)
 	if err != nil {
 		return err
 	}
-	defer v.close()
-
-	var written string
-	var mode unlockMode
-	err = v.withExclusiveTx(func() error {
-		mode = v.mode
-		var bErr error
-		written, bErr = writeBackupFromLiveLocked(canonical, kind, opts.outputPath)
-		return bErr
-	})
-	if err != nil {
+	if err := writePrivateNewFile(opts.outputPath, bundleBytes, canonical); err != nil {
 		return err
 	}
-	s.diagf("wrote encrypted %s backup to %s (mode 0600)", kind, written)
+	s.diagf("wrote encrypted %s backup to %s (mode 0600)", kind, opts.outputPath)
 	if mode.needsTPM() {
 		s.diagf("note: this backup is bound to this machine's TPM and will not decrypt on a different computer")
 	}
@@ -818,43 +854,48 @@ func (s *credentialService) backupVault(kind vaultKind, opts credentialCmdOpts) 
 }
 
 func (s *credentialService) restoreVault(kind vaultKind, opts credentialCmdOpts) error {
-	s.harden(opts.mlock)
-	canonical, err := canonicalVaultPath(opts.vaultPath)
-	if err != nil {
-		return err
-	}
 	raw, err := readRegularFileLimited(opts.inputPath, maxBackupBytes, true)
 	if err != nil {
 		return err
 	}
+	_, err = s.restoreVaultFromBytes(kind, opts, raw)
+	return err
+}
+
+func (s *credentialService) restoreVaultFromBytes(kind vaultKind, opts credentialCmdOpts, raw []byte) (string, error) {
+	s.harden(opts.mlock)
+	canonical, err := canonicalVaultPath(opts.vaultPath)
+	if err != nil {
+		return "", err
+	}
 	bundle, err := parseVaultBackupBytes(raw, kind)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if opts.backupPath != "" {
 		if _, err := validateOutputPath(opts.backupPath, canonical); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if _, err := os.Stat(canonical); err == nil && !opts.replace {
-		return fmt.Errorf("destination %s vault already exists at %s (pass --replace to overwrite after backup)", kind, canonical)
+		return "", fmt.Errorf("destination %s vault already exists at %s (pass --replace to overwrite after backup)", kind, canonical)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return "", err
 	}
 
 	if err := s.requireAuth(fmt.Sprintf("Restore %s vault from backup", kind)); err != nil {
-		return err
+		return "", err
 	}
 	if bundle.Mode.needsTPM() {
 		if err := tpmAvailable(); err != nil {
-			return err
+			return "", err
 		}
 	}
 	var pass []byte
 	if bundle.Mode.needsPassphrase() {
 		pass, err = s.readPassphrase(opts.passFD, false, "")
 		if err != nil {
-			return err
+			return "", err
 		}
 		defer zero(pass)
 	}
@@ -862,51 +903,51 @@ func (s *credentialService) restoreVault(kind vaultKind, opts credentialCmdOpts)
 	// Prove the backup decrypts and matches expected kind before modifying destination.
 	verified, err := openTypedVaultFromBytes(canonical, kind, bundle.VaultBytes, bundle.TPMBlob, pass)
 	if err != nil {
-		return fmt.Errorf("backup verification failed: %w", err)
+		return "", fmt.Errorf("backup verification failed: %w", err)
 	}
 	defer verified.close()
 
 	lock, err := acquireVaultLock(canonical)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer lock.release()
 
 	if err := recoverVaultTx(canonical); err != nil {
-		return err
+		return "", err
 	}
 	var prevBackup string
 	if _, err := os.Stat(canonical); err == nil {
 		if !opts.replace {
-			return fmt.Errorf("destination %s vault already exists at %s (pass --replace to overwrite)", kind, canonical)
+			return "", fmt.Errorf("destination %s vault already exists at %s (pass --replace to overwrite)", kind, canonical)
 		}
 		prevBackup, err = writeBackupFromLiveLocked(canonical, kind, opts.backupPath)
 		if err != nil {
-			return fmt.Errorf("backing up existing destination before restore: %w", err)
+			return "", fmt.Errorf("backing up existing destination before restore: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return "", err
 	}
 
 	if err := commitVaultPair(canonical, bundle.VaultBytes, bundle.TPMBlob); err != nil {
-		return fmt.Errorf("committing restored vault: %w", err)
+		return "", fmt.Errorf("committing restored vault: %w", err)
 	}
 
 	liveCheck, err := openTypedVaultLocked(canonical, kind, pass)
 	if err != nil {
-		return fmt.Errorf("restored vault failed reopening verification: %w", err)
+		return "", fmt.Errorf("restored vault failed reopening verification: %w", err)
 	}
 	equal := verified.equalRecordsLocked(liveCheck)
 	liveCheck.close()
 	if !equal {
-		return errors.New("restored vault verification detected record mismatch")
+		return "", errors.New("restored vault verification detected record mismatch")
 	}
 
 	if prevBackup != "" {
 		s.diagf("backed up previous %s vault to %s", kind, prevBackup)
 	}
 	s.diagf("restored %s vault to %s (unlock: %s)", kind, canonical, bundle.Mode)
-	return nil
+	return prevBackup, nil
 }
 
 func writeJSONOutput(w io.Writer, v any) error {

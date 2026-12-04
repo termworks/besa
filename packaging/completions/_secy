@@ -42,6 +42,8 @@ password|passkey)
 	local -a cred_args
 	cred_args=(
 		'--vault[path to the encrypted vault file]:vault file:_files'
+		'--socket[secy serve broker socket path]:socket:_files'
+		'--local[force direct local vault access]'
 		'--unlock[unlock mode for init]:mode:($modes)'
 		'--passphrase-fd[read vault or backup passphrase from fd]:fd:(0)'
 		'--new-passphrase-fd[read new passphrase for rekey from fd]:fd:(0)'
@@ -70,6 +72,7 @@ serve)
 	(( CURRENT-- ))
 	_arguments -S \
 		'-vault[path to the encrypted vault file]:vault file:_files' \
+		'-password-vault[path to the encrypted password vault file]:vault file:_files' \
 		'-unlock[unlock mode for a new vault]:mode:($modes)' \
 		'-uv[user verification method]:method:($uv)' \
 		'-uv-strict[deny when the fingerprint sensor is unusable]' \
@@ -79,6 +82,10 @@ serve)
 		'-auto-approve[approve every request without prompting (testing only)]' \
 		'-passphrase-fd[read the vault passphrase from this file descriptor]:fd:(0)' \
 		'-v[log every CTAPHID frame]' \
+		'-broker[enable Unix socket broker on /run/secy/secy.sock]' \
+		'-broker-socket[Unix socket path for broker mode]:socket:_files' \
+		'-broker-user[login user authorized for broker SO_PEERCRED and fprintd]:user:_users' \
+		'-no-uhid[run broker without opening /dev/uhid]' \
 		'-h[print flag defaults and exit]'
 	return
 	;;
@@ -86,6 +93,7 @@ esac
 
 _arguments -S \
 	'-vault[path to the encrypted vault file]:vault file:_files' \
+	'-password-vault[path to the encrypted password vault file]:vault file:_files' \
 	'-unlock[unlock mode for a new vault]:mode:($modes)' \
 	'-rekey[re-encrypt an existing vault, then exit]:mode:($modes)' \
 	'-uv[user verification method]:method:($uv)' \
@@ -100,5 +108,9 @@ _arguments -S \
 	'-new-passphrase-fd[read the new passphrase for -rekey from this fd]:fd:(0)' \
 	'-tpm-selftest[seal and unseal a test secret, then exit]' \
 	'-v[log every CTAPHID frame]' \
+	'-broker[enable Unix socket broker on /run/secy/secy.sock]' \
+	'-broker-socket[Unix socket path for broker mode]:socket:_files' \
+	'-broker-user[login user authorized for broker SO_PEERCRED and fprintd]:user:_users' \
+	'-no-uhid[run broker without opening /dev/uhid]' \
 	'-version[print version, commit hash and commit date, then exit]' \
 	'-h[print flag defaults and exit]'

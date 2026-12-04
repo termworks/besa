@@ -16,12 +16,12 @@ _secy() {
 	local uv="fingerprint prompt"
 	local consent="prompt fingerprint"
 
-	local cred_opts="--vault --unlock --passphrase-fd --new-passphrase-fd --input --output --backup --json --replace --yes --all --mlock --mlock=false --help"
+	local cred_opts="--vault --socket --local --unlock --passphrase-fd --new-passphrase-fd --input --output --backup --json --replace --yes --all --mlock --mlock=false --help"
 	local pw_add_opts="$cred_opts --username --url --password-fd"
-	local serve_opts="-vault -unlock -uv -uv-strict -consent -uv-grace -mlock -mlock=false -auto-approve -passphrase-fd -v -h"
-	local opts="-vault -unlock -rekey -uv -uv-strict -consent -uv-grace
+	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -mlock -mlock=false -auto-approve -passphrase-fd -v -broker -broker-socket -broker-user -no-uhid -h"
+	local opts="-vault -password-vault -unlock -rekey -uv -uv-strict -consent -uv-grace
 		-mlock -mlock=false -list -forget -auto-approve
-		-passphrase-fd -new-passphrase-fd -tpm-selftest -v -version -h"
+		-passphrase-fd -new-passphrase-fd -tpm-selftest -v -broker -broker-socket -broker-user -no-uhid -version -h"
 
 	case "$prev" in
 	-vault|--vault|--input|--output|--backup)

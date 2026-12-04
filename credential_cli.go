@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -102,6 +103,9 @@ func findCredentialAction(name string) (*credentialActionSpec, string, bool) {
 
 type credentialCmdOpts struct {
 	vaultPath  string
+	vaultSet   bool
+	socketPath string
+	local      bool
 	unlock     string
 	passFD     int
 	newPassFD  int
@@ -117,6 +121,26 @@ type credentialCmdOpts struct {
 	all        bool
 	mlock      bool
 	selector   string
+}
+
+func resolveBrokerSocketForCmd(svc *credentialService, opts credentialCmdOpts) string {
+	if opts.socketPath != "" {
+		return opts.socketPath
+	}
+	if opts.local || opts.vaultSet {
+		return ""
+	}
+	if envSock := os.Getenv("SECY_BROKER_SOCKET"); envSock != "" {
+		return envSock
+	}
+	cand := defaultBrokerSocket
+	if svc != nil && svc.defaultSocket != "" {
+		cand = svc.defaultSocket
+	}
+	if brokerSocketAvailable(cand) {
+		return cand
+	}
+	return ""
 }
 
 func runCredentialCommand(svc *credentialService, kind vaultKind, args []string) error {
@@ -145,6 +169,10 @@ func runCredentialCommand(svc *credentialService, kind vaultKind, args []string)
 	opts, err := parseCredentialFlags(kind, spec.Name, aliasUsed, rest)
 	if err != nil {
 		return err
+	}
+
+	if sock := resolveBrokerSocketForCmd(svc, opts); sock != "" {
+		return runBrokerCredentialCommand(svc, sock, kind, spec.Name, opts)
 	}
 
 	switch spec.Name {
@@ -261,6 +289,19 @@ func parseCredentialFlags(kind vaultKind, action, aliasUsed string, args []strin
 				return opts, err
 			}
 			opts.vaultPath = v
+			opts.vaultSet = true
+		case "socket":
+			v, err := nextVal("--socket", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.socketPath = v
+		case "local":
+			b, err := parseBoolVal("--local", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.local = b
 		case "unlock":
 			v, err := nextVal("--unlock", &i, inline, hasInline)
 			if err != nil {
@@ -375,6 +416,12 @@ func parseCredentialFlags(kind vaultKind, action, aliasUsed string, args []strin
 	}
 
 	// Enforce per-action flag applicability and stream conflict checks.
+	if opts.socketPath != "" && opts.local {
+		return opts, errors.New("--socket and --local cannot be combined")
+	}
+	if opts.socketPath != "" && opts.vaultSet {
+		return opts, errors.New("--socket cannot be combined with --vault (the broker manages vault paths)")
+	}
 	if unlockSet && action != "init" {
 		return opts, errors.New("--unlock is only valid with `init` (use `rekey` on existing vaults)")
 	}
@@ -525,7 +572,9 @@ func printGroupHelp(w io.Writer, kind vaultKind) {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "DEFAULT VAULT\n  %s\n\n", defaultVaultPathFor(kind))
 	fmt.Fprintln(w, "COMMON OPTIONS (must precede positional arguments)")
-	fmt.Fprintln(w, "  --vault PATH              select the vault file")
+	fmt.Fprintln(w, "  --vault PATH              select a local vault file (bypasses broker)")
+	fmt.Fprintln(w, "  --socket PATH             talk to secy serve broker socket (default auto-detect /run/secy/secy.sock)")
+	fmt.Fprintln(w, "  --local                   force direct local vault access instead of broker")
 	fmt.Fprintln(w, "  --unlock MODE             creation mode for `init`: passphrase, tpm, tpm+passphrase")
 	fmt.Fprintln(w, "  --passphrase-fd N         read current vault or backup passphrase from fd N")
 	fmt.Fprintln(w, "  --new-passphrase-fd N     read new passphrase for `rekey` from fd N")

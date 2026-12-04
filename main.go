@@ -34,16 +34,21 @@ func vlogf(format string, args ...any) {
 }
 
 type serveOptions struct {
-	vaultPath   string
-	unlock      string
-	uv          string
-	uvStrict    bool
-	consent     string
-	uvGrace     time.Duration
-	mlock       bool
-	autoApprove bool
-	passFD      int
-	verbose     bool
+	vaultPath     string
+	passwordVault string
+	unlock        string
+	uv            string
+	uvStrict      bool
+	consent       string
+	uvGrace       time.Duration
+	mlock         bool
+	autoApprove   bool
+	passFD        int
+	verbose       bool
+	broker        bool
+	brokerSocket  string
+	brokerUser    string
+	noUHID        bool
 }
 
 type usageError struct{ err error }
@@ -112,6 +117,7 @@ func finishCLI(stderr io.Writer, err error) int {
 
 func bindServeFlags(fs *flag.FlagSet, opts *serveOptions) {
 	fs.StringVar(&opts.vaultPath, "vault", defaultVaultPath(), "path to the encrypted passkey vault file")
+	fs.StringVar(&opts.passwordVault, "password-vault", "", "path to the encrypted password vault file (broker mode)")
 	fs.StringVar(&opts.unlock, "unlock", "passphrase", "unlock mode for a NEW vault: passphrase, tpm, or tpm+passphrase")
 	fs.StringVar(&opts.uv, "uv", "fingerprint", "user verification: fingerprint or prompt")
 	fs.BoolVar(&opts.uvStrict, "uv-strict", false, "deny when the fingerprint sensor is unusable instead of falling back to the prompt")
@@ -121,6 +127,10 @@ func bindServeFlags(fs *flag.FlagSet, opts *serveOptions) {
 	fs.BoolVar(&opts.autoApprove, "auto-approve", false, "approve every request without prompting (testing only)")
 	fs.IntVar(&opts.passFD, "passphrase-fd", -1, "read the vault passphrase from this file descriptor")
 	fs.BoolVar(&opts.verbose, "v", false, "log every CTAPHID frame")
+	fs.BoolVar(&opts.broker, "broker", false, "enable the Unix socket broker on /run/secy/secy.sock")
+	fs.StringVar(&opts.brokerSocket, "broker-socket", "", "Unix socket path for broker mode (implies -broker)")
+	fs.StringVar(&opts.brokerUser, "broker-user", "", "login username authorized for broker SO_PEERCRED and fprintd verification")
+	fs.BoolVar(&opts.noUHID, "no-uhid", false, "run broker without opening /dev/uhid (requires -broker)")
 }
 
 func runServeCommand(args []string, svc *credentialService) error {
@@ -296,38 +306,37 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	logf("%s", versionLine())
 	hardenProcess(opts.mlock, logf)
 
-	if err := checkUHIDAccess(); err != nil {
-		return err
+	brokerEnabled := opts.broker || opts.brokerSocket != ""
+	if opts.noUHID && !brokerEnabled {
+		return errors.New("-no-uhid requires -broker or -broker-socket")
 	}
 
-	v, err := loadDaemonVault(opts, svc)
+	allowedUIDs, targetUser, err := resolveAllowedUIDs(opts.brokerUser)
 	if err != nil {
 		return err
 	}
-	defer v.close()
 
-	var ap approver
-	if opts.autoApprove {
-		logf("WARNING: -auto-approve is set. Every request will be granted without asking.")
-		ap = autoApprover{}
-	} else {
-		ap, err = newMenuApprover()
-		if err != nil {
-			return fmt.Errorf("no approval UI available: %w\n"+
-				"       (omarchy-menu-select is required, or run with -auto-approve for testing)", err)
+	passwordVault := opts.passwordVault
+	if passwordVault == "" {
+		if opts.vaultPath != defaultVaultPath() {
+			passwordVault = opts.vaultPath + ".passwords"
+		} else {
+			passwordVault = defaultPasswordVaultPath()
 		}
 	}
 
 	var verifier biometricVerifier
 	switch opts.uv {
 	case "fingerprint":
-		if opts.autoApprove {
+		if opts.autoApprove && !brokerEnabled {
 			break
 		}
-		fv, err := newFingerprintVerifier(logf)
-		if err != nil {
-			logf("fingerprint verification unavailable (%v)", err)
-			logf("continuing with the desktop prompt as the only check; pass -uv prompt to silence this")
+		fv, fvErr := newFingerprintVerifierForUser(targetUser, logf)
+		if fvErr != nil {
+			logf("fingerprint verification unavailable (%v)", fvErr)
+			if !opts.noUHID {
+				logf("continuing with the desktop prompt as the only check; pass -uv prompt to silence this")
+			}
 			verifier = nil
 		} else {
 			verifier = fv
@@ -337,6 +346,50 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	default:
 		return fmt.Errorf("unknown -uv value %q (want fingerprint or prompt)", opts.uv)
 	}
+
+	var broker *brokerServer
+	if brokerEnabled {
+		sockPath := opts.brokerSocket
+		if sockPath == "" {
+			sockPath = defaultBrokerSocket
+		}
+		brokerAuth := func() (biometricVerifier, error) {
+			return newFingerprintVerifierForUser(targetUser, logf)
+		}
+		broker, err = startBrokerServer(brokerServerConfig{
+			SocketPath:    sockPath,
+			PasskeyVault:  opts.vaultPath,
+			PasswordVault: passwordVault,
+			AllowedUIDs:   allowedUIDs,
+			Verifier:      verifier,
+			OpenAuth:      brokerAuth,
+			Logf:          logf,
+		})
+		if err != nil {
+			return err
+		}
+		defer broker.close()
+	}
+
+	if opts.noUHID {
+		logf("broker active without /dev/uhid (user=%s, passkey=%s, password=%s)", targetUser, opts.vaultPath, passwordVault)
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		logf("shutting down")
+		broker.close()
+		return nil
+	}
+
+	if err := checkUHIDAccess(); err != nil {
+		return err
+	}
+
+	v, err := loadDaemonVault(opts, svc)
+	if err != nil {
+		return err
+	}
+	defer v.close()
 
 	fingerprintConsent := false
 	switch opts.consent {
@@ -350,6 +403,23 @@ func runServe(opts serveOptions, svc *credentialService) error {
 		}
 	default:
 		return fmt.Errorf("unknown -consent value %q (want prompt or fingerprint)", opts.consent)
+	}
+
+	var ap approver
+	if opts.autoApprove {
+		logf("WARNING: -auto-approve is set. Every request will be granted without asking.")
+		ap = autoApprover{}
+	} else {
+		ap, err = newMenuApprover()
+		if err != nil {
+			if fingerprintConsent {
+				logf("no desktop approval menu (%v); running headless with fingerprint-only consent", err)
+				ap = headlessApprover{}
+			} else {
+				return fmt.Errorf("no approval UI available: %w\n"+
+					"       (omarchy-menu-select is required, or run with -consent fingerprint / -auto-approve)", err)
+			}
+		}
 	}
 
 	if opts.uvGrace > 0 && verifier != nil {
@@ -376,6 +446,9 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	}
 
 	shutdown := func() {
+		if broker != nil {
+			broker.close()
+		}
 		_ = dev.destroy()
 		_ = dev.f.Close()
 	}

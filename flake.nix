@@ -15,7 +15,19 @@
 
   outputs =
     { self, nixpkgs, flake-utils, ... }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
+    let
+      nixosModule =
+        { pkgs, ... }:
+        {
+          imports = [ ./nix/module.nix ];
+          services.secy.package = pkgs.lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.secy;
+        };
+    in
+    {
+      nixosModules.secy = nixosModule;
+      nixosModules.default = nixosModule;
+    }
+    // flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
       system:
       let
         pkgs = import nixpkgs { inherit system; };

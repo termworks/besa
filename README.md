@@ -189,6 +189,33 @@ Notes on passkey import/export and backups:
   never overwritten. If a vault is externally rekeyed to a new passphrase, the
   running daemon clears its stale key and returns an error until restarted.
 
+### Privileged broker mode (`secy serve --broker`)
+
+To isolate vault files and `/dev/tpmrm0` from your login user (so same-user
+processes cannot read vault files or ask the TPM to unseal directly), run
+`secy serve` as a dedicated `secy` system service:
+
+- Vault files live under `/var/lib/secy/` (`0700`, owned by `secy:secy`).
+- Only the `secy` user has access to `/dev/tpmrm0` and `/dev/uhid`; browsers
+  still discover the virtual `/dev/hidrawN` device through udev's
+  `60-fido-id.rules`.
+- `secy serve --broker` exposes `/run/secy/secy.sock` (authorized via
+  `SO_PEERCRED` for `--broker-user`). Every CLI `password`/`passkey` command
+  auto-detects `/run/secy/secy.sock` (override with `--socket PATH` or force
+  direct local mode with `--local` / `--vault PATH`).
+- Inside the daemon, every operation still requires a fresh `fprintd` scan
+  authorized via `packaging/50-secy-fprintd.rules`.
+
+On NixOS, enable the exported flake module:
+
+```nix
+imports = [ inputs.secy.nixosModules.secy ];
+services.secy = {
+  enable = true;
+  user = "youruser";
+};
+```
+
 Legacy single-dash aliases (`secy -list`, `secy -forget ...`, `secy -rekey ...`,
 `secy -tpm-selftest`, `secy -version`, and daemon flags without `serve`) remain
 supported and route through the shared implementations.

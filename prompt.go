@@ -90,3 +90,10 @@ type autoApprover struct{}
 func (autoApprover) confirm(title string, choices []string) (string, error) {
 	return choices[0], nil
 }
+
+// headlessApprover denies menu-only prompts when secy serve runs as a headless system service.
+type headlessApprover struct{}
+
+func (headlessApprover) confirm(title string, choices []string) (string, error) {
+	return "", errors.New("no interactive desktop menu in headless service mode")
+}

@@ -86,7 +86,13 @@ Alias for \fBadd \-\-input FILE\fR.
 Options must precede positional arguments:
 .TP
 .BI \-\-vault " PATH"
-Vault file path.
+Vault file path (bypasses broker).
+.TP
+.BI \-\-socket " PATH"
+Talk to a \fBsecy serve --broker\fR Unix socket (auto-detects \fI/run/secy/secy.sock\fR).
+.TP
+.B \-\-local
+Force direct local vault access instead of connecting to the broker socket.
 .TP
 .BI \-\-unlock " MODE"
 Unlock mode for \fBinit\fR: \fBpassphrase\fR, \fBtpm\fR, or \fBtpm+passphrase\fR.
@@ -138,6 +144,9 @@ Default:
 or
 .IR ~/.local/share/secy/vault.pkv .
 .TP
+.BI \-password-vault " PATH"
+Path to the encrypted password vault file in broker mode.
+.TP
 .BI \-unlock " MODE"
 Unlock mode used when creating a new vault.
 .TP
@@ -179,6 +188,18 @@ Approve FIDO2 requests without prompting (testing only; daemon scope only).
 .TP
 .B \-v
 Log every CTAPHID frame.
+.TP
+.B \-broker
+Enable the Unix socket broker on \fI/run/secy/secy.sock\fR.
+.TP
+.BI \-broker-socket " PATH"
+Unix socket path for broker mode (implies \fB\-broker\fR).
+.TP
+.BI \-broker-user " USER"
+Login username authorized via \fBSO_PEERCRED\fR and verified via \fBfprintd\fR.
+.TP
+.B \-no-uhid
+Run broker mode without opening \fI/dev/uhid\fR.
 .TP
 .B \-version
 Legacy alias for \fBsecy version\fR.
