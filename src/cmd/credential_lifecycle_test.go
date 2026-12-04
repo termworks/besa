@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/auth"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/auth"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 func TestParameterizedVaultLifecycle(t *testing.T) {
@@ -248,14 +248,14 @@ func TestPasskeyImportRejectsMalformedAndMultiConflict(t *testing.T) {
 	validKey := testPrivateKey(t)
 
 	badPayloads := []string{
-		`{"format":"secy-record","version":99,"kind":"passkey","record":{}}`,
+		`{"format":"besa-record","version":99,"kind":"passkey","record":{}}`,
 		`{"format":"wrong","version":1,"kind":"passkey","record":{}}`,
-		`{"format":"secy-record","version":1,"kind":"password","record":{}}`,
-		`{"format":"secy-record","version":1,"kind":"passkey","record":{"id":"AAAA","rp_id":".dummy","user_id":"AQ==","private_key":"` + b64(validKey) + `","created_at":"2026-01-01T00:00:00Z"}}`,
-		`{"format":"secy-record","version":1,"kind":"passkey","record":{"id":"AAAA","rp_id":"example.com","user_id":"AQ==","private_key":"` + b64(p384Bytes) + `","created_at":"2026-01-01T00:00:00Z"}}`,
-		`{"format":"secy-record","version":1,"kind":"passkey","record":{"id":"AAAA","rp_id":"example.com","user_id":"AQ==","private_key":"not-a-key","created_at":"2026-01-01T00:00:00Z"}}`,
-		`{"format":"secy-record","version":1,"kind":"passkey","record":{"id":"AAAA","rp_id":"example.com","user_id":"AQ==","private_key":"` + b64(validKey) + `","created_at":"2026-01-01T00:00:00Z"}} trailing`,
-		`{"format":"secy-record","version":1`,
+		`{"format":"besa-record","version":1,"kind":"password","record":{}}`,
+		`{"format":"besa-record","version":1,"kind":"passkey","record":{"id":"AAAA","rp_id":".dummy","user_id":"AQ==","private_key":"` + b64(validKey) + `","created_at":"2026-01-01T00:00:00Z"}}`,
+		`{"format":"besa-record","version":1,"kind":"passkey","record":{"id":"AAAA","rp_id":"example.com","user_id":"AQ==","private_key":"` + b64(p384Bytes) + `","created_at":"2026-01-01T00:00:00Z"}}`,
+		`{"format":"besa-record","version":1,"kind":"passkey","record":{"id":"AAAA","rp_id":"example.com","user_id":"AQ==","private_key":"not-a-key","created_at":"2026-01-01T00:00:00Z"}}`,
+		`{"format":"besa-record","version":1,"kind":"passkey","record":{"id":"AAAA","rp_id":"example.com","user_id":"AQ==","private_key":"` + b64(validKey) + `","created_at":"2026-01-01T00:00:00Z"}} trailing`,
+		`{"format":"besa-record","version":1`,
 	}
 
 	beforeBytes, _ := os.ReadFile(vaultPath)

@@ -1,6 +1,6 @@
 local make = oslo.make
 
-local NAME = "secy"
+local NAME = "besa"
 local MODULE = oslo.fs.read("go.mod"):match("^module%s+(%S+)")
 assert(MODULE, "go.mod is missing its module line")
 
@@ -160,7 +160,7 @@ make.alias("c", "compile")
 -- Run recipe
 make.recipe{
   name = "run",
-  desc = "run secy (flags go in --args)",
+  desc = "run besa (flags go in --args)",
   deps = { "build" },
   params = { { "--args", desc = "quoted argument string" } },
   run = function(a)
@@ -264,9 +264,9 @@ make.recipe{
   params = { { "--source", desc = "flake reference, default ." } },
   run = function(a)
     if type(a.source) == "string" then
-      sh.nix("build", "--accept-flake-config", "--no-link", a.source .. "#secy", "-L", "--print-out-paths")
+      sh.nix("build", "--accept-flake-config", "--no-link", a.source .. "#besa", "-L", "--print-out-paths")
     else
-      sh.nix("build", "--accept-flake-config", ".#secy", "-L")
+      sh.nix("build", "--accept-flake-config", ".#besa", "-L")
     end
   end,
 }

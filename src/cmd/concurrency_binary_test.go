@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/fido"
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/fido"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 func TestSubprocessVaultWriterHelper(t *testing.T) {
-	vaultPath := os.Getenv("SECY_TEST_SUBPROC_VAULT")
-	workerID := os.Getenv("SECY_TEST_SUBPROC_ID")
+	vaultPath := os.Getenv("BESA_TEST_SUBPROC_VAULT")
+	workerID := os.Getenv("BESA_TEST_SUBPROC_ID")
 	if vaultPath == "" || workerID == "" {
 		return
 	}
@@ -75,8 +75,8 @@ func TestSubprocessConcurrentWritersAndLockAlias(t *testing.T) {
 			defer wg.Done()
 			cmd := exec.Command(exe, "-test.run=^TestSubprocessVaultWriterHelper$")
 			cmd.Env = append(os.Environ(),
-				"SECY_TEST_SUBPROC_VAULT="+target,
-				fmt.Sprintf("SECY_TEST_SUBPROC_ID=%d", id),
+				"BESA_TEST_SUBPROC_VAULT="+target,
+				fmt.Sprintf("BESA_TEST_SUBPROC_ID=%d", id),
 			)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
@@ -181,7 +181,7 @@ func TestBinaryCLISmoke(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds binary; skipped with -short")
 	}
-	bin := filepath.Join(t.TempDir(), "secy")
+	bin := filepath.Join(t.TempDir(), "besa")
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
 	build := exec.Command(goBin, "build", "-o", bin, "..")
 	build.Env = append(os.Environ(), "GOFLAGS=")
@@ -203,7 +203,7 @@ func TestBinaryCLISmoke(t *testing.T) {
 		cmd := exec.Command(bin, args...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Errorf("secy %v failed: %v\n%s", args, err, out)
+			t.Errorf("besa %v failed: %v\n%s", args, err, out)
 		}
 	}
 
@@ -221,7 +221,7 @@ func TestBinaryCLISmoke(t *testing.T) {
 	}
 
 	helpOut, _ := exec.Command(bin, "help").CombinedOutput()
-	if !strings.Contains(string(helpOut), "secy password") || !strings.Contains(string(helpOut), "secy passkey") {
+	if !strings.Contains(string(helpOut), "besa password") || !strings.Contains(string(helpOut), "besa passkey") {
 		t.Fatalf("root help missing symmetric groups:\n%s", helpOut)
 	}
 }

@@ -14,10 +14,10 @@ import (
 
 	"github.com/godbus/dbus/v5"
 
-	"github.com/termworks/secy/src/pkg/auth"
-	"github.com/termworks/secy/src/pkg/harden"
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/auth"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 // Config configures the org.freedesktop.secrets D-Bus provider.
@@ -58,7 +58,7 @@ func Start(cfg Config) (*Server, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	if cfg.DefaultLevel > vault.LevelTPMPAMPhrase {
+	if cfg.DefaultLevel > vault.LevelYubiKey {
 		return nil, fmt.Errorf("invalid default level %d", cfg.DefaultLevel)
 	}
 
@@ -433,7 +433,14 @@ func (s *Server) getItemSecret(path dbus.ObjectPath, sessionPath dbus.ObjectPath
 	}
 
 	plain := rec.Password
-	if rec.Level == vault.LevelTPMPAMPhrase {
+	if rec.Level == vault.LevelTPMPAM && len(rec.LockedSecret) > 0 {
+		unwrapped, err := s.cfg.Vault.UnsealLevel1Secret(rec.LockedSecret, nil)
+		if err != nil {
+			return Secret{}, errIsLocked(err.Error())
+		}
+		defer harden.Zero(unwrapped)
+		plain = unwrapped
+	} else if rec.Level == vault.LevelTPMPAMPhrase {
 		if s.cfg.EntryPassPrompt == nil {
 			return Secret{}, errIsLocked("level-2 entry requires passphrase via CLI")
 		}
@@ -448,6 +455,8 @@ func (s *Server) getItemSecret(path dbus.ObjectPath, sessionPath dbus.ObjectPath
 		}
 		defer harden.Zero(unwrapped)
 		plain = unwrapped
+	} else if rec.Level == vault.LevelYubiKey {
+		return Secret{}, errIsLocked("level-3 YubiKey-only secret requires CLI with --identity")
 	}
 
 	ct := rec.ContentType
@@ -494,11 +503,37 @@ func (s *Server) setItemSecret(path dbus.ObjectPath, sec Secret, sender dbus.Sen
 	}
 	defer harden.Zero(plain)
 
+	var l1Locked []byte
+	if existing.Level == vault.LevelTPMPAM && s.cfg.Vault.Mode() == vault.ModeAge {
+		var sErr error
+		l1Locked, sErr = s.cfg.Vault.SealLevel1Secret(plain)
+		if sErr != nil {
+			return errFailed(sErr.Error())
+		}
+	}
+	var l3Locked []byte
+	if existing.Level == vault.LevelYubiKey {
+		var sErr error
+		l3Locked, sErr = s.cfg.Vault.SealLevel3Secret(plain)
+		if sErr != nil {
+			return errFailed(sErr.Error())
+		}
+	}
+
 	if _, err := s.cfg.Vault.UpdatePassword(name, func(r *vault.PasswordRecord) error {
 		if r.Level == vault.LevelTPMPAMPhrase {
 			return errors.New("level-2 secrets must be updated via CLI")
 		}
-		r.Password = append([]byte(nil), plain...)
+		if len(l1Locked) > 0 {
+			r.Password = nil
+			r.LockedSecret = l1Locked
+		} else if len(l3Locked) > 0 {
+			r.Password = nil
+			r.LockedSecret = l3Locked
+		} else {
+			r.Password = append([]byte(nil), plain...)
+			r.LockedSecret = nil
+		}
 		if sec.ContentType != "" {
 			r.ContentType = sec.ContentType
 		}
@@ -602,7 +637,14 @@ func (s *Server) createItem(props map[string]dbus.Variant, sec Secret, replace b
 	if rec.Username == "" && rec.URL == "" {
 		vault.SyncMetadataFromBody(&rec)
 	}
-	if rec.Level == vault.LevelTPMPAMPhrase {
+	if rec.Level == vault.LevelTPMPAM && s.cfg.Vault.Mode() == vault.ModeAge {
+		locked, err := s.cfg.Vault.SealLevel1Secret(plain)
+		if err != nil {
+			return "", "", errFailed(err.Error())
+		}
+		rec.Password = nil
+		rec.LockedSecret = locked
+	} else if rec.Level == vault.LevelTPMPAMPhrase {
 		if s.cfg.EntryPassPrompt == nil {
 			return "", "", errIsLocked("level-2 creation requires passphrase via CLI")
 		}
@@ -612,6 +654,13 @@ func (s *Server) createItem(props map[string]dbus.Variant, sec Secret, replace b
 		}
 		defer harden.Zero(ep)
 		locked, err := vault.SealEntrySecret(vault.KindPassword, rec.Name, ep, plain)
+		if err != nil {
+			return "", "", errFailed(err.Error())
+		}
+		rec.Password = nil
+		rec.LockedSecret = locked
+	} else if rec.Level == vault.LevelYubiKey {
+		locked, err := s.cfg.Vault.SealLevel3Secret(plain)
 		if err != nil {
 			return "", "", errFailed(err.Error())
 		}
@@ -693,7 +742,7 @@ func (o *serviceObj) CreateCollection(props map[string]dbus.Variant, alias strin
 	if alias == "default" || alias == "" {
 		return CollectionPath, EmptyPromptPath, nil
 	}
-	return "", "", errNotSupported("secy provides a single default collection")
+	return "", "", errNotSupported("besa provides a single default collection")
 }
 
 func (o *serviceObj) SearchItems(attrs map[string]string) ([]dbus.ObjectPath, []dbus.ObjectPath, *dbus.Error) {

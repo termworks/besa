@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/tpm"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/tpm"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 var (
@@ -36,7 +36,7 @@ type usageError struct{ err error }
 func (u usageError) Error() string { return u.err.Error() }
 func (u usageError) Unwrap() error { return u.err }
 
-// Execute configures build metadata and dispatches the secy CLI.
+// Execute configures build metadata and dispatches the besa CLI.
 func Execute(ver, rev, revDate string, exit func(int), args []string) {
 	buildVersion, buildCommit, buildCommitDate = ver, rev, revDate
 	loadBuildInfo()
@@ -177,7 +177,7 @@ func formatVersion(version, commit, commitDate string) string {
 	if commitDate == "" {
 		commitDate = "unknown"
 	}
-	return fmt.Sprintf("secy %s (%s, %s)", version, commit, commitDate)
+	return fmt.Sprintf("besa %s (%s, %s)", version, commit, commitDate)
 }
 
 func runCLI(args []string, svc *credentialService) int {
@@ -192,7 +192,7 @@ func runCLI(args []string, svc *credentialService) int {
 		case "tpm-selftest":
 			if len(args) > 1 {
 				if isHelpArg(args[1]) {
-					fmt.Fprintln(svc.stderr, "Usage: secy tpm-selftest")
+					fmt.Fprintln(svc.stderr, "Usage: besa tpm-selftest")
 					return 0
 				}
 				return finishCLI(svc.stderr, usageError{fmt.Errorf("unexpected argument %q for tpm-selftest", args[1])})
@@ -201,7 +201,7 @@ func runCLI(args []string, svc *credentialService) int {
 		case "version":
 			if len(args) > 1 {
 				if isHelpArg(args[1]) {
-					fmt.Fprintln(svc.stderr, "Usage: secy version")
+					fmt.Fprintln(svc.stderr, "Usage: besa version")
 					return 0
 				}
 				return finishCLI(svc.stderr, usageError{fmt.Errorf("unexpected argument %q for version", args[1])})
@@ -213,7 +213,7 @@ func runCLI(args []string, svc *credentialService) int {
 			return 0
 		}
 		if !strings.HasPrefix(args[0], "-") {
-			return finishCLI(svc.stderr, usageError{fmt.Errorf("unknown command %q (run `secy help`)", args[0])})
+			return finishCLI(svc.stderr, usageError{fmt.Errorf("unknown command %q (run `besa help`)", args[0])})
 		}
 	}
 
@@ -242,14 +242,14 @@ func runLegacyRoot(args []string, svc *credentialService) error {
 		rekeyMode   string
 		newPassFD   int
 	)
-	fs := flag.NewFlagSet("secy", flag.ContinueOnError)
+	fs := flag.NewFlagSet("besa", flag.ContinueOnError)
 	fs.SetOutput(svc.stderr)
 	bindServeFlags(fs, &opts)
 	fs.BoolVar(&showVersion, "version", false, "print version, commit hash and commit date, then exit")
 	fs.BoolVar(&tpmSelftest, "tpm-selftest", false, "seal and unseal a test secret, then exit")
-	fs.BoolVar(&listFlag, "list", false, "list stored passkeys, then exit (alias: `secy passkey list`)")
-	fs.StringVar(&forgetSel, "forget", "", "delete passkeys matching a site or credential id prefix (alias: `secy passkey delete`)")
-	fs.StringVar(&rekeyMode, "rekey", "", "re-encrypt an existing passkey vault under this unlock mode (alias: `secy passkey rekey`)")
+	fs.BoolVar(&listFlag, "list", false, "list stored passkeys, then exit (alias: `besa passkey list`)")
+	fs.StringVar(&forgetSel, "forget", "", "delete passkeys matching a site or credential id prefix (alias: `besa passkey delete`)")
+	fs.StringVar(&rekeyMode, "rekey", "", "re-encrypt an existing passkey vault under this unlock mode (alias: `besa passkey rekey`)")
 	fs.IntVar(&newPassFD, "new-passphrase-fd", -1, "read the NEW passphrase for -rekey from this file descriptor")
 	fs.Usage = func() { printRootHelp(svc.stderr) }
 
@@ -260,7 +260,7 @@ func runLegacyRoot(args []string, svc *credentialService) error {
 		return usageError{err}
 	}
 	if fs.NArg() > 0 {
-		return usageError{fmt.Errorf("unexpected argument %q (run `secy help`)", fs.Arg(0))}
+		return usageError{fmt.Errorf("unexpected argument %q (run `besa help`)", fs.Arg(0))}
 	}
 	markServeFlags(fs, &opts)
 
@@ -274,7 +274,7 @@ func runLegacyRoot(args []string, svc *credentialService) error {
 		return usageError{errors.New("conflicting action flags; choose one action")}
 	}
 	if (listFlag || forgetSel != "" || rekeyMode != "") && opts.autoApprove {
-		return usageError{errors.New("-auto-approve is only valid for `secy serve`, not credential management")}
+		return usageError{errors.New("-auto-approve is only valid for `besa serve`, not credential management")}
 	}
 	if newPassFD >= 0 && rekeyMode == "" {
 		return usageError{errors.New("-new-passphrase-fd is only valid with -rekey")}

@@ -279,7 +279,7 @@ func parseProcStatStartTime(statLine string) (uint64, error) {
 func randomCancelID() string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
-	return "secy-" + hex.EncodeToString(b[:])
+	return "besa-" + hex.EncodeToString(b[:])
 }
 
 // StartTTYPolkitAgent starts pkttyagent --fallback for the current TTY process.

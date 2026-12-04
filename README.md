@@ -1,62 +1,71 @@
-# secy
+# besa
 
-TPM-backed FIDO2 passkey authenticator, Freedesktop Secret Service (`org.freedesktop.secrets`), and encrypted password manager for Linux.
-`secy serve` registers a virtual USB FIDO2 HID device (`/dev/uhid`) and serves `org.freedesktop.secrets` on the session D-Bus from the same encrypted password vault used by the `secy password` CLI.
+*From Albanian **besa** — a pledge of honour; trust.*
 
-Passkeys and passwords live in separate AES-256-GCM vaults sealed to the machine's TPM by default, managed through symmetric CLI groups (`secy password` and `secy passkey`), `org.freedesktop.secrets` clients (`secret-tool`, browsers, desktop apps), or the `secy serve --broker` Unix socket daemon.
+Post-quantum `age`, TPM 2.0, and FIDO2 credential manager for Linux.
+`besa serve` registers a virtual USB FIDO2 HID device (`/dev/uhid`) and exposes `org.freedesktop.secrets` on the session D-Bus from the same encrypted password vault used by the `besa pw` / `besa pk` CLI.
+
+Vaults (`vault.pkv.password` and `vault.pkv.passkey`) support multi-recipient **Post-Quantum `age`** (`ML-KEM-768 + X25519`, `age1pq1...`): sealed to each machine's TPM for tap-free daily use and encrypted to your YubiKey (`age1tagpq1...` / `age1yubikey1...`) for multi-PC portability and zero lock-in recovery (`age -d`).
 
 ## Security levels
 
-Set per entry with `--level` on `add` / `import` (or `-default-level` on `secy serve`):
+Set per entry with `--level` on `add`/`generate`/`edit` or change anytime with `level`:
 
-| Level | Protection | Use case |
+| Level | Encryption & gate | Use case |
 |---|---|---|
-| `0` (default) | **TPM only** | Zero prompt — API keys, scripts |
-| `1` | **TPM + PAM** | Polkit/PAM (`/etc/pam.d/polkit-1`: gaze, fingerprint, password) |
-| `2` | **TPM + PAM + passphrase** | Extra per-entry passphrase encrypting the secret inside the vault |
+| `0` (default) | **TPM L0 (`age1pq1...`) + YubiKey** | Instant unlock — API keys, scripts |
+| `1` | **TPM L1 (`PolicySigned`, PAM gaze/fprintd) + YubiKey** | Separate ciphertext; TPM enforces root Polkit signature after PAM |
+| `2` | **Per-entry passphrase + PAM** | Inner AES-256-GCM; stops even root + TPM |
+| `3` | **YubiKey-only PQ `age`** | No TPM recipient — physical YubiKey required |
 
 ## Usage
 
 ```sh
-# Initialize vaults (defaults to --unlock tpm)
-secy pw init
-secy pk init
+# Initialize PQ age vaults (TPM + YubiKey; optional --pcr 7 for Secure Boot)
+besa pw init --unlock age --recipient age1tagpq1...
+besa pk init --unlock age --recipient age1tagpq1...
+
+# Enroll a second PC (one YubiKey tap adds its L0+L1 PQ TPM keys)
+besa pw enroll --identity ~/.config/age/yubikey.txt
+besa pw recipients                                    # inspect recipients & PQ audit
+besa pw merge /path/to/other/vault.pkv.password       # per-entry merge by UpdatedAt
 
 # Passwords (gopass-style paths & multi-line docs: line 1 = password, lines 2+ = key: value / notes)
-secy pw add api/openai                               # level 0 (TPM only)
-secy pw edit /work/aws/prod                          # $EDITOR in /dev/shm (RAM-only)
-secy pw gen --level=1 bank/login 24                  # level 1 (TPM + PAM)
-secy pw ls [work/]                                   # tree view (--table / --json)
-secy pw get work/aws/prod                            # line 1 only (script-safe; -c to clip, -f username)
-secy pw show work/aws/prod                           # full multi-line document
-secy pw mv work/aws archive/aws                      # move entry or folder
-secy pw level api/openai 2                           # change entry level (0, 1, or 2)
+besa pw add api/openai                                # level 0 (TPM only)
+besa pw edit /work/aws/prod                           # $EDITOR in /dev/shm (RAM-only)
+besa pw gen --level=1 bank/login 24                   # level 1 (PolicySigned TPM + PAM)
+besa pw add --level=3 crypto/seed                     # level 3 (YubiKey-only PQ age)
+besa pw ls [work/]                                    # tree view (--table / --json)
+besa pw get work/aws/prod                             # line 1 only (-c to clip, -f username)
+besa pw show work/aws/prod                            # full multi-line document
+besa pw mv work/aws archive/aws                       # move entry or folder
+besa pw level api/openai 2                            # change entry level (0, 1, 2, or 3)
 
-# Passkeys (natural <site>/<account> tree, optional folder groups via `mv`)
-secy pk ls
-secy pk mv github.com/alice work
-secy pk export --output key.json <ID>
-secy pk import --level=1 --input key.json
+# Passkeys (natural <site>/<account> tree, optional groups via `mv`)
+besa pk ls
+besa pk mv github.com/alice work
+besa pk export --output key.json <ID>
+besa pk import --level=1 --input key.json
 
 # Run FIDO2 authenticator + org.freedesktop.secrets daemon
-secy serve
+besa serve
 ```
 
-Options precede positional arguments. Run `secy help`, `secy password --help`, `secy passkey --help`, or `secy serve --help` for full flags.
+Options precede positional arguments. Run `besa help`, `besa pw --help`, `besa pk --help`, or `besa serve --help` for full flags.
 
 ## Install
 
 ### NixOS (recommended)
 
-Enables the system broker (`/run/secy/secy.sock`), `/var/lib/secy`, Polkit policy (`com.termworks.secy.authenticate`), and `/dev/uhid` udev rule:
+Enables the privileged system broker (`/run/besa/besa.sock`), `/var/lib/besa` (`0700`, including root-only `PolicySigned` L1 signing key), Polkit policy (`com.termworks.besa.authenticate`), and `/dev/uhid` udev rule:
 
 ```nix
 # flake.nix
-inputs.secy.url = "github:termworks/secy";
+inputs.besa.url = "github:termworks/besa";
 
 # configuration.nix
-imports = [ inputs.secy.nixosModules.secy ];
-services.secy = {
+imports = [ inputs.besa.nixosModules.besa ];
+services.besa = {
   enable = true;
   user = "youruser";
 };
@@ -65,17 +74,17 @@ services.secy = {
 ### Build from source
 
 ```sh
-oslo make build            # static binary at ./secy
+oslo make build            # static binary at ./besa
 # or
-go build -o secy ./src
+go build -o besa ./src
 ```
 
-Systemd units, udev rules, Polkit policy, shell completions, and the `secy(1)` man page live in [`packaging/`](packaging/README.md).
+Systemd units, udev rules, Polkit policy, shell completions, and the `besa(1)` man page live in [`packaging/`](packaging/README.md).
 
 ## Verification
 
 ```sh
-secy tpm-selftest          # verify /dev/tpmrm0 seal/unseal
+besa tpm-selftest          # verify /dev/tpmrm0 seal/unseal
 oslo make verify           # fmt, vet, unit tests, static build
 ```
 

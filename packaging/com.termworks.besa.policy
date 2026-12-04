@@ -3,11 +3,11 @@
  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
-  <vendor>secy</vendor>
-  <vendor_url>https://github.com/termworks/secy</vendor_url>
-  <action id="com.termworks.secy.authenticate">
-    <description>Authenticate to access a protected secy credential</description>
-    <message>Authentication is required to access a protected secy credential</message>
+  <vendor>besa</vendor>
+  <vendor_url>https://github.com/termworks/besa</vendor_url>
+  <action id="com.termworks.besa.authenticate">
+    <description>Authenticate to access a protected besa credential</description>
+    <message>Authentication is required to access a protected besa credential</message>
     <defaults>
       <allow_any>auth_self</allow_any>
       <allow_inactive>auth_self</allow_inactive>

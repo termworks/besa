@@ -13,7 +13,7 @@ func TestModulePathAllowsGoInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = "module github.com/termworks/secy\n"
+	const want = "module github.com/termworks/besa\n"
 	if !strings.HasPrefix(string(data), want) {
 		t.Fatalf("go.mod must start with %q", strings.TrimSuffix(want, "\n"))
 	}
@@ -35,10 +35,10 @@ func TestPackagingDocsCoverFlags(t *testing.T) {
 
 	root := filepath.Join("..", "..")
 	files := map[string]func(body, name string) bool{
-		filepath.Join(root, "packaging/secy.1"):                manCoversFlag,
-		filepath.Join(root, "packaging/completions/secy.bash"): bashCoversFlag,
-		filepath.Join(root, "packaging/completions/_secy"):     zshCoversFlag,
-		filepath.Join(root, "packaging/completions/secy.fish"): fishCoversFlag,
+		filepath.Join(root, "packaging/besa.1"):                manCoversFlag,
+		filepath.Join(root, "packaging/completions/besa.bash"): bashCoversFlag,
+		filepath.Join(root, "packaging/completions/_besa"):     zshCoversFlag,
+		filepath.Join(root, "packaging/completions/besa.fish"): fishCoversFlag,
 	}
 	for path, covers := range files {
 		data, err := os.ReadFile(path)

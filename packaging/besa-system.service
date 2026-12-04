@@ -1,20 +1,20 @@
 [Unit]
-Description=Secy privileged FIDO2 authenticator and Polkit/PAM credential broker
-Documentation=man:secy(1)
+Description=Besa privileged FIDO2 authenticator and Polkit/PAM credential broker
+Documentation=man:besa(1)
 After=dbus.service polkit.service systemd-udevd.service
 
 [Service]
 Type=simple
 # Runs as a locked-down system service so polkitd allows CheckAuthorization on behalf of --broker-user.
 User=root
-Group=secy
-StateDirectory=secy
+Group=besa
+StateDirectory=besa
 StateDirectoryMode=0700
-RuntimeDirectory=secy
+RuntimeDirectory=besa
 RuntimeDirectoryMode=0750
 
 # Set --broker-user to your login username so SO_PEERCRED and Polkit/PAM match your account.
-ExecStart=/usr/bin/secy serve --broker --broker-socket /run/secy/secy.sock --broker-user USER --vault /var/lib/secy/vault.pkv.passkey --password-vault /var/lib/secy/vault.pkv.password -unlock tpm -uv polkit -uv-strict -consent pam
+ExecStart=/usr/bin/besa serve --broker --broker-socket /run/besa/besa.sock --broker-user USER --vault /var/lib/besa/vault.pkv.passkey --password-vault /var/lib/besa/vault.pkv.password -unlock tpm -uv polkit -uv-strict -consent pam
 
 Restart=on-failure
 RestartSec=5

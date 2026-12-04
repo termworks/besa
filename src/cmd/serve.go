@@ -11,13 +11,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/auth"
-	"github.com/termworks/secy/src/pkg/fido"
-	"github.com/termworks/secy/src/pkg/harden"
-	"github.com/termworks/secy/src/pkg/secrets"
-	"github.com/termworks/secy/src/pkg/tpm"
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/auth"
+	"github.com/termworks/besa/src/pkg/fido"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/secrets"
+	"github.com/termworks/besa/src/pkg/tpm"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 type serveOptions struct {
@@ -44,18 +44,18 @@ type serveOptions struct {
 func bindServeFlags(fs *flag.FlagSet, opts *serveOptions) {
 	fs.StringVar(&opts.vaultPath, "vault", vault.DefaultPath(), "path to the encrypted passkey vault file")
 	fs.StringVar(&opts.passwordVault, "password-vault", "", "path to the encrypted password vault file (Secret Service and broker mode)")
-	fs.StringVar(&opts.unlock, "unlock", "tpm", "unlock mode for a NEW vault: tpm (default), passphrase, or tpm+passphrase")
+	fs.StringVar(&opts.unlock, "unlock", "tpm", "unlock mode for a NEW vault: tpm (default), age, passphrase, or tpm+passphrase")
 	fs.StringVar(&opts.uv, "uv", "polkit", "user verification: polkit (PAM: gaze/fprintd/unix), fingerprint, or prompt")
 	fs.BoolVar(&opts.uvStrict, "uv-strict", false, "deny when the verifier is unusable instead of falling back to the prompt")
 	fs.StringVar(&opts.consent, "consent", "pam", "how to take consent: pam (Polkit/PAM), fingerprint (touch only), or prompt")
 	fs.DurationVar(&opts.uvGrace, "uv-grace", 5*time.Second, "reuse a recent scan for repeat requests from the SAME site (0 disables)")
-	fs.IntVar(&opts.defaultLevel, "default-level", 0, "default security level for browser-registered passkeys and new Secret Service items (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)")
+	fs.IntVar(&opts.defaultLevel, "default-level", 0, "default security level for browser-registered passkeys and new Secret Service items (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase, 3=YubiKey)")
 	fs.BoolVar(&opts.mlock, "mlock", true, "lock memory so keys cannot be written to swap")
 	fs.BoolVar(&opts.autoApprove, "auto-approve", false, "approve every request without prompting (testing only)")
 	fs.IntVar(&opts.passFD, "passphrase-fd", -1, "read the vault passphrase from this file descriptor")
 	fs.BoolVar(&opts.verbose, "v", false, "log every CTAPHID frame")
 	fs.BoolVar(&opts.secrets, "secrets", true, "expose password vault over org.freedesktop.secrets on the session D-Bus")
-	fs.BoolVar(&opts.broker, "broker", false, "enable the Unix socket broker on /run/secy/secy.sock")
+	fs.BoolVar(&opts.broker, "broker", false, "enable the Unix socket broker on /run/besa/besa.sock")
 	fs.StringVar(&opts.brokerSocket, "broker-socket", "", "Unix socket path for broker mode (implies -broker)")
 	fs.StringVar(&opts.brokerUser, "broker-user", "", "login username authorized for broker SO_PEERCRED and PAM/Polkit")
 	fs.BoolVar(&opts.noUHID, "no-uhid", false, "run Secret Service or broker without opening /dev/uhid")
@@ -71,11 +71,11 @@ func markServeFlags(fs *flag.FlagSet, opts *serveOptions) {
 
 func runServeCommand(args []string, svc *credentialService) error {
 	var opts serveOptions
-	fs := flag.NewFlagSet("secy serve", flag.ContinueOnError)
+	fs := flag.NewFlagSet("besa serve", flag.ContinueOnError)
 	fs.SetOutput(svc.stderr)
 	bindServeFlags(fs, &opts)
 	fs.Usage = func() {
-		fmt.Fprintln(svc.stderr, "Usage: secy serve [OPTIONS]")
+		fmt.Fprintln(svc.stderr, "Usage: besa serve [OPTIONS]")
 		fmt.Fprintln(svc.stderr)
 		fmt.Fprintln(svc.stderr, "Run the virtual FIDO2 authenticator daemon.")
 		fmt.Fprintln(svc.stderr)
@@ -117,6 +117,23 @@ func loadDaemonVault(opts serveOptions, svc *credentialService) (*vault.Vault, e
 			return nil, err
 		}
 		mode = m
+	}
+
+	if mode == vault.ModeAge {
+		if isNew {
+			v, err := vault.CreateAge(canonical, vault.KindPasskey, vault.AgeCreateOptions{})
+			if err != nil {
+				return nil, err
+			}
+			logf("created a new vault at %s (unlock: age)", canonical)
+			return v, nil
+		}
+		v, err := vault.OpenAge(canonical, vault.KindPasskey, nil)
+		if err != nil {
+			return nil, err
+		}
+		logf("unlocked %s (unlock: age, %d passkey(s))", canonical, v.Count())
+		return v, nil
 	}
 
 	if mode.NeedsTPM() {
@@ -175,6 +192,23 @@ func loadDaemonPasswordVault(path string, opts serveOptions, svc *credentialServ
 			return nil, err
 		}
 		mode = m
+	}
+
+	if mode == vault.ModeAge {
+		if isNew {
+			v, err := vault.CreateAge(canonical, vault.KindPassword, vault.AgeCreateOptions{})
+			if err != nil {
+				return nil, err
+			}
+			logf("created a new password vault at %s (unlock: age)", canonical)
+			return v, nil
+		}
+		v, err := vault.OpenAge(canonical, vault.KindPassword, nil)
+		if err != nil {
+			return nil, err
+		}
+		logf("unlocked %s (unlock: age, %d password(s))", canonical, v.Count())
+		return v, nil
 	}
 
 	if mode.NeedsTPM() {
@@ -254,8 +288,8 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	if opts.noUHID && !brokerEnabled && !opts.secrets {
 		return errors.New("-no-uhid requires -broker, -broker-socket, or -secrets")
 	}
-	if opts.defaultLevel < 0 || opts.defaultLevel > 2 {
-		return fmt.Errorf("invalid -default-level %d (want 0, 1, or 2)", opts.defaultLevel)
+	if opts.defaultLevel < 0 || opts.defaultLevel > int(vault.LevelYubiKey) {
+		return fmt.Errorf("invalid -default-level %d (want 0, 1, 2, or 3)", opts.defaultLevel)
 	}
 
 	allowedUIDs, targetUser, targetUID, err := resolveAllowedUIDs(opts.brokerUser)
@@ -428,7 +462,7 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	if err != nil {
 		return err
 	}
-	if err := dev.Create("Secy (virtual FIDO2)"); err != nil {
+	if err := dev.Create("Besa (virtual FIDO2)"); err != nil {
 		return err
 	}
 

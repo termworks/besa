@@ -10,10 +10,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/termworks/secy/src/pkg/auth"
-	"github.com/termworks/secy/src/pkg/harden"
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/auth"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 // Authenticator handles CTAP2 commands backed by a passkey vault.
@@ -151,7 +151,7 @@ func (a *Authenticator) getInfo() []byte {
 }
 
 func (a *Authenticator) selection() []byte {
-	choice, err := a.Approver.Confirm("Use Secy for this site?", []string{"Use it", "Cancel"})
+	choice, err := a.Approver.Confirm("Use Besa for this site?", []string{"Use it", "Cancel"})
 	if err != nil || choice != "Use it" {
 		return []byte{StatusOperationDenied}
 	}
@@ -301,6 +301,9 @@ func (a *Authenticator) getAssertion(body []byte) []byte {
 		}
 		entryPass = p
 		defer harden.Zero(entryPass)
+	} else if chosen.Level == vault.LevelYubiKey {
+		a.log("getAssertion: level-3 YubiKey-only passkey for %s cannot be signed headlessly without YubiKey identity", req.RPID)
+		return []byte{StatusOperationDenied}
 	}
 
 	chosen, count, authData, sig, err := a.Vault.SignAssertionTxWithKey(req.RPID, chosen.ID, req.AllowList, req.ClientDataHash, entryPass)

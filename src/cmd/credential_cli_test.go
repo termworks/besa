@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/fido"
-	"github.com/termworks/secy/src/pkg/tpm"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/fido"
+	"github.com/termworks/besa/src/pkg/tpm"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 type fakeTPMProvider struct {
@@ -211,7 +211,7 @@ func (h *testHarness) run(args ...string) (int, string, string) {
 }
 
 func TestCommandSymmetryAcrossGroups(t *testing.T) {
-	wantActions := []string{"init", "add", "list", "get", "delete", "find", "mv", "level", "rekey", "backup", "restore"}
+	wantActions := []string{"init", "add", "list", "get", "delete", "find", "mv", "level", "recipients", "enroll", "merge", "rekey", "backup", "restore"}
 	gotActions := credentialActionNames()
 	if strings.Join(gotActions, ",") != strings.Join(wantActions, ",") {
 		t.Fatalf("actions = %v, want %v", gotActions, wantActions)
@@ -291,7 +291,7 @@ func TestParserRejectsInvalidAndConflictingFlags(t *testing.T) {
 		{"password", "add", "--passphrase-fd", "3", "--password-fd", "3", "foo"},
 		{"password", "add", "--passphrase-fd", "3", "--entry-passphrase-fd", "3", "foo"},
 		{"password", "add", "--password-fd", "4", "--entry-passphrase-fd", "4", "foo"},
-		{"password", "add", "--level", "3", "foo"},
+		{"password", "add", "--level", "4", "foo"},
 		{"password", "add", "--level", "-1", "foo"},
 		{"password", "add", "--level", "abc", "foo"},
 		{"password", "list", "--level", "1"},

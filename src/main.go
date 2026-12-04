@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/termworks/secy/src/cmd"
+	"github.com/termworks/besa/src/cmd"
 )
 
 var (

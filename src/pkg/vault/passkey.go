@@ -107,12 +107,15 @@ func ValidatePasskeyRecord(c StoredCredential) error {
 	if err := ValidateTextField("user_display", c.UserDisplay, MaxFieldBytes, true); err != nil {
 		return err
 	}
-	if c.Level > LevelTPMPAMPhrase {
-		return fmt.Errorf("invalid security level %d (want 0, 1, or 2)", c.Level)
+	if c.Level > LevelYubiKey {
+		return fmt.Errorf("invalid security level %d (want 0, 1, 2, or 3)", c.Level)
 	}
-	if c.Level == LevelTPMPAMPhrase && len(c.LockedSecret) > 0 {
+	if len(c.LockedSecret) > 0 {
+		if c.Level == LevelTPMOnly {
+			return errors.New("level-0 stored passkey must not carry locked_secret")
+		}
 		if len(c.PrivateKey) > 0 {
-			return errors.New("level-2 stored passkey must not carry plaintext private_key")
+			return fmt.Errorf("level-%d stored passkey must not carry plaintext private_key", c.Level)
 		}
 	} else {
 		if len(c.PrivateKey) == 0 {
@@ -190,7 +193,7 @@ func UnmarshalPasskeyExport(raw []byte) (StoredCredential, error) {
 	if err := DecodeStrictJSON(raw, &env); err != nil {
 		return StoredCredential{}, fmt.Errorf("invalid passkey record JSON: %w", err)
 	}
-	if env.Format != recordExportFormat {
+	if env.Format != recordExportFormat && env.Format != legacyRecordExportFormat {
 		return StoredCredential{}, fmt.Errorf("unexpected record format %q (want %q)", env.Format, recordExportFormat)
 	}
 	if env.Version != recordExportVersion {

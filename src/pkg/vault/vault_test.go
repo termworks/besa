@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/tpm"
+	"github.com/termworks/besa/src/pkg/tpm"
 )
 
 func writeLegacyV1Vault(t *testing.T, path string, passphrase []byte, contents vaultContents) {

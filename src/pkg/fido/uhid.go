@@ -96,8 +96,8 @@ func (d *UHIDDevice) Create(name string) error {
 	ev := make([]byte, uhidEventSize)
 	binary.LittleEndian.PutUint32(ev[0:], UHIDCreate2)
 	copy(ev[offName:offName+127], name)
-	copy(ev[offPhys:offPhys+63], "secy")
-	copy(ev[offUniq:offUniq+63], "secy-0")
+	copy(ev[offPhys:offPhys+63], "besa")
+	copy(ev[offUniq:offUniq+63], "besa-0")
 	binary.LittleEndian.PutUint16(ev[offRDSize:], uint16(len(fidoReportDescriptor)))
 	binary.LittleEndian.PutUint16(ev[offBus:], busUSB)
 	binary.LittleEndian.PutUint32(ev[offVendor:], 0x1209)
@@ -185,7 +185,7 @@ func ReportNode(logf func(string, ...any)) {
 	matches, _ := filepath.Glob("/sys/class/hidraw/hidraw*")
 	for _, m := range matches {
 		data, err := os.ReadFile(filepath.Join(m, "device", "uevent"))
-		if err != nil || !strings.Contains(string(data), "secy") {
+		if err != nil || !strings.Contains(string(data), "besa") {
 			continue
 		}
 		node := "/dev/" + filepath.Base(m)

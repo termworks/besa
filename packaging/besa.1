@@ -1,27 +1,27 @@
-.TH SECY 1 2026-12-04 "secy" "User Commands"
+.TH BESA 1 2026-12-04 "besa" "User Commands"
 .SH NAME
-secy \- software FIDO2 authenticator and encrypted password/passkey manager for Linux
+besa \- software FIDO2 authenticator and encrypted password/passkey manager for Linux
 .SH SYNOPSIS
-.B secy
+.B besa
 .BR password | pw | passkey | pk
 .I ACTION
 [\fIOPTION\fR]... [\fIARG\fR]...
 .br
-.B secy serve
+.B besa serve
 [\fIOPTION\fR]...
 .br
-.B secy
+.B besa
 .BR tpm-selftest | version | help
 .SH DESCRIPTION
-.B secy
+.B besa
 is a software FIDO2 authenticator and symmetric local credential manager for
 passwords and passkeys.
-.B secy serve
+.B besa serve
 registers a virtual FIDO HID device with the kernel so browsers discover it like
 a hardware security key.
 .PP
 Passwords and passkeys are managed through two symmetric command groups
-(\fBsecy password\fR and \fBsecy passkey\fR) backed by separate AES-256-GCM
+(\fBbesa password\fR and \fBbesa passkey\fR) backed by separate AES-256-GCM
 encrypted vaults with shared locking, crash-safe transactions, backup/restore,
 and strict fail-closed fingerprint verification.
 .SH CREDENTIAL ACTIONS
@@ -34,10 +34,11 @@ expose the same actions and aliases:
 .B init
 Create an empty encrypted vault with
 .BR \-\-unlock
-(\fBpassphrase\fR, \fBtpm\fR, or \fBtpm+passphrase\fR).
+(\fBtpm\fR, \fBage\fR, \fBpassphrase\fR, or \fBtpm+passphrase\fR).
+\fB\-\-unlock age\fR creates a multi-recipient post-quantum (\fBML-KEM-768 + X25519\fR) vault sealed to this machine's TPM plus any \fB\-\-recipient\fR keys (e.g. YubiKey).
 .TP
 .B add \fR(\fBinsert\fR, \fBimport\fR)
-Store an interactively entered password (\fBsecy password add path/to/secret\fR),
+Store an interactively entered password (\fBbesa password add path/to/secret\fR),
 a multi-line gopass document (\fB\-\-multiline\fR), a raw file (\fB\-\-file FILE\fR),
 or a full versioned JSON record (\fB\-\-input FILE\fR; \fB\-\fR reads stdin).
 For passkeys, \fBadd\fR imports the complete record including its P-256 private
@@ -50,10 +51,10 @@ Pass \fB\-\-table\fR (\fB\-\-flat\fR) for aligned columns or \fB\-\-json\fR for 
 .TP
 .B get \fR(\fBexport\fR)
 Retrieve a secret record for an unambiguous single match.
-\fBsecy password get PATH\fR writes line 1 (exact password bytes without a trailing newline);
+\fBbesa password get PATH\fR writes line 1 (exact password bytes without a trailing newline);
 pass \fB\-\-full\fR for the entire multi-line body, \fB\-\-field KEY\fR for a \fBkey: value\fR line,
 \fB\-\-clip\fR to copy to clipboard, or \fB\-\-json\fR to export the full record envelope.
-\fBsecy passkey get SELECTOR\fR exports the complete passkey record including its private key.
+\fBbesa passkey get SELECTOR\fR exports the complete passkey record including its private key.
 .TP
 .B delete \fR(\fBrm\fR)
 Delete selected records after showing every affected entry.
@@ -67,7 +68,16 @@ Case-insensitive substring search across non-secret paths and metadata.
 Move or rename a password entry or folder prefix, or assign/clear a passkey display group.
 .TP
 .B level
-Change an existing entry's security level (\fB0\fR, \fB1\fR, or \fB2\fR), enforcing PAM authentication when moving to or from level 1/2.
+Change an existing entry's security level (\fB0\fR, \fB1\fR, \fB2\fR, or \fB3\fR), enforcing PAM authentication when moving to or from level 1/2.
+.TP
+.B recipients
+List, add, or remove age recipients on a \fBModeAge\fR vault (\fBlist\fR, \fBadd REC\fR, \fBremove SEL\fR) and audit whether all recipients are post-quantum.
+.TP
+.B enroll
+Unlock a synced age vault with \fB\-\-identity FILE\fR (e.g. YubiKey) and enroll this machine's L0 and \fBPolicySigned\fR L1 PQ TPM keys (optional \fB\-\-pcr 7\fR).
+.TP
+.B merge
+Merge entries and recipients from another vault file per entry (newer \fBUpdatedAt\fR for passwords; union and max \fBSignCount\fR for passkeys).
 .TP
 .B show
 (\fBpassword\fR only) Print the full multi-line gopass document (\fB\-\-only\fR for line 1, \fB\-\-field KEY\fR, or \fB\-\-clip\fR).
@@ -110,16 +120,34 @@ Options must precede positional arguments:
 Vault file path (bypasses broker).
 .TP
 .BI \-\-socket " PATH"
-Talk to a \fBsecy serve --broker\fR Unix socket (auto-detects \fI/run/secy/secy.sock\fR).
+Talk to a \fBbesa serve --broker\fR Unix socket (auto-detects \fI/run/besa/besa.sock\fR).
 .TP
 .B \-\-local
 Force direct local vault access instead of connecting to the broker socket.
 .TP
 .BI \-\-unlock " MODE"
-Unlock mode for \fBinit\fR: \fBtpm\fR (default), \fBpassphrase\fR, or \fBtpm+passphrase\fR.
+Unlock mode for \fBinit\fR: \fBtpm\fR (default), \fBage\fR, \fBpassphrase\fR, or \fBtpm+passphrase\fR.
 .TP
-.BI \-\-level " 0|1|2"
-Per-entry security level on \fBadd\fR/\fBimport\fR: \fB0\fR (TPM only, default), \fB1\fR (TPM + PAM/Polkit), or \fB2\fR (TPM + PAM/Polkit + per-entry passphrase).
+.BI \-\-level " 0|1|2|3"
+Per-entry security level: \fB0\fR (TPM only, default), \fB1\fR (PolicySigned TPM + PAM/Polkit), \fB2\fR (PAM + per-entry passphrase), or \fB3\fR (YubiKey-only PQ age).
+.TP
+.BI \-\-recipient " [LABEL=]REC"
+Extra age recipient for \fBinit\fR / \fBrekey\fR (repeatable; e.g. YubiKey \fBage1tagpq1...\fR).
+.TP
+.BI \-\-identity " FILE"
+External age/YubiKey identity file (default: \fB$BESA_AGE_IDENTITY\fR or \fI~/.config/besa/identity.txt\fR).
+.TP
+.BI \-\-pcr " LIST"
+Optional comma-separated TPM PCR indices for \fBinit\fR / \fBrekey\fR / \fBenroll\fR (e.g. \fB\-\-pcr 7\fR; off by default).
+.TP
+.BI \-\-role " ROLE"
+Recipient role (\fByubikey\fR, \fBrecovery\fR, \fBtpm-l0\fR, or \fBtpm-l1\fR).
+.TP
+.BI \-\-label " NAME"
+Label for a machine or recipient entry.
+.TP
+.B \-\-no-tpm
+Create or rekey an age vault without sealing local TPM keys.
 .TP
 .BI \-\-passphrase-fd " N"
 Read current vault or backup passphrase from file descriptor \fIN\fR.
@@ -188,15 +216,15 @@ Generated password length between 8 and 256 (\fBpassword generate\fR, default 24
 .B \-\-no-symbols
 Omit punctuation characters when generating passwords (\fBpassword generate\fR).
 .SH SERVE AND LEGACY OPTIONS
-Single-dash flags are supported on \fBsecy serve\fR and as backward-compatible
+Single-dash flags are supported on \fBbesa serve\fR and as backward-compatible
 root aliases:
 .TP
 .BI \-vault " PATH"
 Path to the encrypted passkey vault file.
 Default:
-.I $XDG_DATA_HOME/secy/vault.pkv.passkey
+.I $XDG_DATA_HOME/besa/vault.pkv.passkey
 or
-.IR ~/.local/share/secy/vault.pkv.passkey .
+.IR ~/.local/share/besa/vault.pkv.passkey .
 .TP
 .BI \-password-vault " PATH"
 Path to the encrypted password vault file (Secret Service and broker mode).
@@ -205,7 +233,7 @@ Path to the encrypted password vault file (Secret Service and broker mode).
 Unlock mode used when creating a new vault.
 .TP
 .BI \-rekey " MODE"
-Legacy alias for \fBsecy passkey rekey MODE\fR.
+Legacy alias for \fBbesa passkey rekey MODE\fR.
 .TP
 .BI \-uv " METHOD"
 Daemon user verification: \fBfingerprint\fR (default) or \fBprompt\fR.
@@ -226,10 +254,10 @@ Default security level assigned to browser-registered passkeys (default 0).
 Lock process memory so decrypted keys cannot be written to swap (default true).
 .TP
 .B \-list
-Legacy alias for \fBsecy passkey list\fR.
+Legacy alias for \fBbesa passkey list\fR.
 .TP
 .BI \-forget " SELECTOR"
-Legacy alias for \fBsecy passkey delete SELECTOR\fR.
+Legacy alias for \fBbesa passkey delete SELECTOR\fR.
 .TP
 .BI \-passphrase-fd " N"
 Read the vault passphrase from file descriptor \fIN\fR.
@@ -238,7 +266,7 @@ Read the vault passphrase from file descriptor \fIN\fR.
 Read the new passphrase for \fB\-rekey\fR from file descriptor \fIN\fR.
 .TP
 .B \-tpm-selftest
-Legacy alias for \fBsecy tpm-selftest\fR.
+Legacy alias for \fBbesa tpm-selftest\fR.
 .TP
 .B \-auto-approve
 Approve FIDO2 requests without prompting (testing only; daemon scope only).
@@ -250,7 +278,7 @@ Log every CTAPHID frame.
 Expose the password vault over \fBorg.freedesktop.secrets\fR on the session D-Bus (default true).
 .TP
 .B \-broker
-Enable the Unix socket broker on \fI/run/secy/secy.sock\fR.
+Enable the Unix socket broker on \fI/run/besa/besa.sock\fR.
 .TP
 .BI \-broker-socket " PATH"
 Unix socket path for broker mode (implies \fB\-broker\fR).
@@ -262,34 +290,34 @@ Login username authorized via \fBSO_PEERCRED\fR and verified via \fBfprintd\fR.
 Run Secret Service or broker mode without opening \fI/dev/uhid\fR.
 .TP
 .B \-version
-Legacy alias for \fBsecy version\fR.
+Legacy alias for \fBbesa version\fR.
 .TP
 .B \-h
 Print usage help and exit.
 .SH FILES
 .TP
-.I $XDG_DATA_HOME/secy/vault.pkv.passkey
+.I $XDG_DATA_HOME/besa/vault.pkv.passkey
 Default passkey vault (and \fI.tpm\fR sibling when TPM-bound).
 .TP
-.I $XDG_DATA_HOME/secy/vault.pkv.password
+.I $XDG_DATA_HOME/besa/vault.pkv.password
 Default password vault (and \fI.tpm\fR sibling when TPM-bound).
 .TP
 .I /dev/uhid
-Kernel device used by \fBsecy serve\fR to register the virtual HID authenticator.
+Kernel device used by \fBbesa serve\fR to register the virtual HID authenticator.
 .TP
 .I /dev/tpmrm0
 TPM 2.0 resource manager required for \fBtpm\fR and \fBtpm+passphrase\fR unlock.
 .TP
-.I ~/.local/bin/secy
-Default binary location referenced by \fBsecy.service\fR.
+.I ~/.local/bin/besa
+Default binary location referenced by \fBbesa.service\fR.
 .SH SECURITY BOUNDARY
 TPM wrapping binds vault encryption material to this machine's TPM.
-Fingerprint checks in \fBsecy\fR are software-enforced via \fBfprintd\fR over
+Fingerprint checks in \fBbesa\fR are software-enforced via \fBfprintd\fR over
 D-Bus with pinned owner verification, not cryptographic biometric attestation to
 the TPM.
 Same-user code with access to the files and TPM is outside the application
 boundary.
-Passkey private keys stored in \fBsecy\fR are software P-256 keys (allowing
+Passkey private keys stored in \fBbesa\fR are software P-256 keys (allowing
 explicit full export/import).
 .SH EXIT STATUS
 .TP

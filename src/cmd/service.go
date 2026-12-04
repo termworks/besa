@@ -13,11 +13,12 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/termworks/secy/src/pkg/auth"
-	"github.com/termworks/secy/src/pkg/harden"
-	"github.com/termworks/secy/src/pkg/tpm"
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/agevault"
+	"github.com/termworks/besa/src/pkg/auth"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/tpm"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 const maxPassphraseBytes = 4096
@@ -254,12 +255,16 @@ func (s *credentialService) readInputBytes(inputPath string, maxBytes int64) ([]
 }
 
 func (s *credentialService) openExistingVault(kind vault.Kind, vaultPath string, passFD int) (*vault.Vault, error) {
-	canonical, err := vault.CanonicalPath(vaultPath)
+	return s.openExistingVaultWithOpts(kind, credentialCmdOpts{vaultPath: vaultPath, passFD: passFD})
+}
+
+func (s *credentialService) openExistingVaultWithOpts(kind vault.Kind, opts credentialCmdOpts) (*vault.Vault, error) {
+	canonical, err := vault.CanonicalPath(opts.vaultPath)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := os.Stat(canonical); errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%s vault does not exist at %s (run `secy %s init` first)", kind, canonical, kind)
+		return nil, fmt.Errorf("%s vault does not exist at %s (run `besa %s init` first)", kind, canonical, kind)
 	} else if err != nil {
 		return nil, err
 	}
@@ -268,6 +273,10 @@ func (s *credentialService) openExistingVault(kind vault.Kind, vaultPath string,
 	if err != nil {
 		return nil, err
 	}
+	if mode == vault.ModeAge {
+		extraIDs, _ := s.loadAgeIdentities(opts, false)
+		return vault.OpenAge(canonical, kind, extraIDs)
+	}
 	if mode.NeedsTPM() {
 		if err := tpm.Available(); err != nil {
 			return nil, err
@@ -275,7 +284,7 @@ func (s *credentialService) openExistingVault(kind vault.Kind, vaultPath string,
 	}
 	var pass []byte
 	if mode.NeedsPassphrase() {
-		pass, err = s.readPassphrase(passFD, false, "")
+		pass, err = s.readPassphrase(opts.passFD, false, "")
 		if err != nil {
 			return nil, err
 		}
@@ -298,6 +307,39 @@ func (s *credentialService) initVault(kind vault.Kind, opts credentialCmdOpts) e
 		return fmt.Errorf("%s vault already exists at %s", kind, canonical)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+
+	if mode == vault.ModeAge {
+		pcrs, err := parsePCRSpecs(opts.pcrs)
+		if err != nil {
+			return err
+		}
+		extraRecs, err := parseRecipientFlags(opts.recipients, opts.role, opts.label)
+		if err != nil {
+			return err
+		}
+		v, err := vault.CreateAge(canonical, kind, vault.AgeCreateOptions{
+			ExtraRecipients: extraRecs,
+			PCRs:            pcrs,
+			HostLabel:       opts.label,
+			SkipTPM:         opts.noTPM,
+		})
+		if err != nil {
+			return err
+		}
+		recs, _ := v.Recipients()
+		v.Close()
+		var all []string
+		for _, r := range recs {
+			all = append(all, r.Recipient)
+		}
+		s.diagf("created %s vault at %s (unlock: age, %d recipient(s))", kind, canonical, len(recs))
+		if allPQ, classical := agevault.AuditPostQuantum(all); allPQ {
+			s.diagf("post-quantum status: 100%% PQ (ML-KEM-768 + X25519)")
+		} else if len(classical) > 0 {
+			s.diagf("WARNING: %d classical recipient(s) mixed in: %s", len(classical), strings.Join(classical, ", "))
+		}
+		return nil
 	}
 
 	if mode.NeedsTPM() {
@@ -369,7 +411,7 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 		rec.Level = opts.level
 	}
 
-	v, err := s.openExistingVault(vault.KindPassword, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(vault.KindPassword, opts)
 	if err != nil {
 		return err
 	}
@@ -418,18 +460,14 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 		}
 	}
 
-	if rec.Level == vault.LevelTPMPAMPhrase {
-		entryPass, err := s.readEntryPassphrase(opts.entryPassFD, true, rec.Name)
-		if err != nil {
-			return err
-		}
-		defer harden.Zero(entryPass)
-		locked, err := vault.SealEntrySecret(vault.KindPassword, rec.Name, entryPass, rec.Password)
-		if err != nil {
-			return err
-		}
-		rec.Password = nil
-		rec.LockedSecret = locked
+	plainCopy := append([]byte(nil), rec.Password...)
+	defer harden.Zero(plainCopy)
+	ep, err := s.sealPasswordByLevel(v, &rec, plainCopy, opts, nil)
+	if len(ep) > 0 {
+		defer harden.Zero(ep)
+	}
+	if err != nil {
+		return err
 	}
 
 	if err := v.AddPassword(rec, opts.replace); err != nil {
@@ -455,7 +493,7 @@ func (s *credentialService) addPasskeyRecord(opts credentialCmdOpts) error {
 		cred.Level = opts.level
 	}
 
-	v, err := s.openExistingVault(vault.KindPasskey, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(vault.KindPasskey, opts)
 	if err != nil {
 		return err
 	}
@@ -474,18 +512,14 @@ func (s *credentialService) addPasskeyRecord(opts credentialCmdOpts) error {
 		}
 	}
 
-	if cred.Level == vault.LevelTPMPAMPhrase {
-		entryPass, err := s.readEntryPassphrase(opts.entryPassFD, true, cred.RPID)
-		if err != nil {
-			return err
-		}
-		defer harden.Zero(entryPass)
-		locked, err := vault.SealEntrySecret(vault.KindPasskey, vault.PasskeyEntryIdentity(cred.ID), entryPass, cred.PrivateKey)
-		if err != nil {
-			return err
-		}
-		cred.PrivateKey = nil
-		cred.LockedSecret = locked
+	plainKey := append([]byte(nil), cred.PrivateKey...)
+	defer harden.Zero(plainKey)
+	ep, err := s.sealPasskeyByLevel(v, &cred, plainKey, opts, nil)
+	if len(ep) > 0 {
+		defer harden.Zero(ep)
+	}
+	if err != nil {
+		return err
 	}
 
 	if err := v.ImportPasskey(cred, opts.replace); err != nil {
@@ -502,7 +536,7 @@ func (s *credentialService) listRecords(kind vault.Kind, opts credentialCmdOpts)
 		return err
 	}
 
-	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(kind, opts)
 	if err != nil {
 		return err
 	}
@@ -643,7 +677,7 @@ func (s *credentialService) getRecord(kind vault.Kind, opts credentialCmdOpts) e
 		}
 	}
 
-	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(kind, opts)
 	if err != nil {
 		return err
 	}
@@ -662,24 +696,20 @@ func (s *credentialService) getRecord(kind vault.Kind, opts credentialCmdOpts) e
 		}
 		defer harden.Zero(rec.Password)
 
-		if rec.Level >= vault.LevelTPMPAM {
+		if rec.Level >= vault.LevelTPMPAM && rec.Level < vault.LevelYubiKey {
 			if err := s.requireAuth(fmt.Sprintf("Retrieve password %q", ui.SanitizeTerminalText(rec.Name))); err != nil {
 				return err
 			}
 		}
-		if rec.Level == vault.LevelTPMPAMPhrase {
-			entryPass, err := s.readEntryPassphrase(opts.entryPassFD, false, rec.Name)
-			if err != nil {
-				return err
-			}
-			defer harden.Zero(entryPass)
-			unwrapped, err := vault.UnsealEntrySecret(vault.KindPassword, rec.Name, entryPass, rec.LockedSecret)
-			if err != nil {
-				return err
-			}
-			rec.Password = unwrapped
-			defer harden.Zero(unwrapped)
+		unwrapped, ep, err := s.unsealPasswordByLevel(v, &rec, opts)
+		if len(ep) > 0 {
+			defer harden.Zero(ep)
 		}
+		if err != nil {
+			return err
+		}
+		rec.Password = unwrapped
+		defer harden.Zero(unwrapped)
 
 		switch {
 		case opts.jsonOut:
@@ -716,24 +746,20 @@ func (s *credentialService) getRecord(kind vault.Kind, opts credentialCmdOpts) e
 		cred := matches[0]
 		defer harden.Zero(cred.PrivateKey)
 
-		if cred.Level >= vault.LevelTPMPAM {
+		if cred.Level >= vault.LevelTPMPAM && cred.Level < vault.LevelYubiKey {
 			if err := s.requireAuth(fmt.Sprintf("Export passkey for %s", ui.SanitizeTerminalText(cred.RPID))); err != nil {
 				return err
 			}
 		}
-		if cred.Level == vault.LevelTPMPAMPhrase {
-			entryPass, err := s.readEntryPassphrase(opts.entryPassFD, false, cred.RPID)
-			if err != nil {
-				return err
-			}
-			defer harden.Zero(entryPass)
-			unwrapped, err := vault.UnsealEntrySecret(vault.KindPasskey, vault.PasskeyEntryIdentity(cred.ID), entryPass, cred.LockedSecret)
-			if err != nil {
-				return err
-			}
-			cred.PrivateKey = unwrapped
-			defer harden.Zero(unwrapped)
+		unwrapped, ep, err := s.unsealPasskeyByLevel(v, &cred, opts)
+		if len(ep) > 0 {
+			defer harden.Zero(ep)
 		}
+		if err != nil {
+			return err
+		}
+		cred.PrivateKey = unwrapped
+		defer harden.Zero(unwrapped)
 		payload, err = vault.MarshalPasskeyExport(cred)
 		if err != nil {
 			return err
@@ -765,7 +791,7 @@ func (s *credentialService) getRecord(kind vault.Kind, opts credentialCmdOpts) e
 func (s *credentialService) deleteRecords(kind vault.Kind, opts credentialCmdOpts) error {
 	s.harden(opts.mlock)
 
-	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(kind, opts)
 	if err != nil {
 		return err
 	}
@@ -925,7 +951,7 @@ func (s *credentialService) rekeyVault(kind vault.Kind, opts credentialCmdOpts) 
 		}
 	}
 
-	v, err := s.openExistingVault(kind, canonical, opts.passFD)
+	v, err := s.openExistingVaultWithOpts(kind, opts)
 	if err != nil {
 		return err
 	}
@@ -935,6 +961,31 @@ func (s *credentialService) rekeyVault(kind vault.Kind, opts credentialCmdOpts) 
 		if err := s.requireAuth(fmt.Sprintf("Rekey %s vault to %s", kind, newMode)); err != nil {
 			return err
 		}
+	}
+
+	if newMode == vault.ModeAge {
+		pcrs, err := parsePCRSpecs(opts.pcrs)
+		if err != nil {
+			return err
+		}
+		extraRecs, err := parseRecipientFlags(opts.recipients, opts.role, opts.label)
+		if err != nil {
+			return err
+		}
+		backupWritten, err := v.RekeyToAge(vault.AgeCreateOptions{
+			ExtraRecipients: extraRecs,
+			PCRs:            pcrs,
+			HostLabel:       opts.label,
+			SkipTPM:         opts.noTPM,
+		}, opts.backupPath)
+		if err != nil {
+			return err
+		}
+		if backupWritten != "" {
+			s.diagf("backed up previous %s vault to %s", kind, backupWritten)
+		}
+		s.diagf("rekeyed %s vault to age (%d record(s) verified)", kind, v.Count())
+		return nil
 	}
 
 	var newPass []byte

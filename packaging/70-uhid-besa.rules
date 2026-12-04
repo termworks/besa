@@ -1,0 +1,2 @@
+# Grant /dev/uhid to the dedicated besa broker group instead of the login user.
+KERNEL=="uhid", SUBSYSTEM=="misc", GROUP="besa", MODE="0660"

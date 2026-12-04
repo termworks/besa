@@ -1,8 +1,8 @@
-# bash completion for secy
-# Install as /usr/share/bash-completion/completions/secy
-# or: source packaging/completions/secy.bash
+# bash completion for besa
+# Install as /usr/share/bash-completion/completions/besa
+# or: source packaging/completions/besa.bash
 
-_secy() {
+_besa() {
 	local cur prev cmd sub
 	COMPREPLY=()
 	cur="${COMP_WORDS[COMP_CWORD]}"
@@ -11,13 +11,13 @@ _secy() {
 	sub="${COMP_WORDS[2]:-}"
 
 	local top="password pw passkey pk serve tpm-selftest version help"
-	local actions="init add insert list ls get delete rm find search grep mv move rename level rekey backup restore export import"
+	local actions="init add insert list ls get delete rm find search grep mv move rename level recipients enroll merge rekey backup restore export import"
 	local pw_actions="$actions show edit generate gen cp copy"
-	local modes="passphrase tpm tpm+passphrase"
+	local modes="passphrase tpm tpm+passphrase age"
 	local uv="polkit fingerprint prompt"
 	local consent="pam fingerprint prompt"
 
-	local cred_opts="--vault --socket --local --unlock --level --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --table --flat --json --replace --yes --all --mlock --mlock=false --help"
+	local cred_opts="--vault --socket --local --unlock --level --recipient --identity --pcr --role --label --no-tpm --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --table --flat --json --replace --yes --all --mlock --mlock=false --help"
 	local pw_opts="$cred_opts --username --url --password-fd --multiline --file --full --only --field --clip --length --no-symbols"
 	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -default-level -mlock -mlock=false -auto-approve -passphrase-fd -v -secrets -secrets=false -broker -broker-socket -broker-user -no-uhid -h"
 	local opts="-vault -password-vault -unlock -rekey -uv -uv-strict -consent -uv-grace -default-level
@@ -93,4 +93,4 @@ _secy() {
 	mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
 }
 
-complete -F _secy secy
+complete -F _besa besa

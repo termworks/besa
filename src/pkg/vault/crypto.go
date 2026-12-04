@@ -11,13 +11,14 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/termworks/secy/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/harden"
 )
 
 const (
 	LevelTPMOnly      uint8 = 0
 	LevelTPMPAM       uint8 = 1
 	LevelTPMPAMPhrase uint8 = 2
+	LevelYubiKey      uint8 = 3
 
 	entrySecretMagic = "SLE1"
 	entryHeaderLen   = 4 + saltLen + nonceLen
@@ -25,16 +26,20 @@ const (
 
 var ErrBadEntryPassphrase = errors.New("wrong entry passphrase, or level-2 record is corrupt")
 
-// ParseSecurityLevel parses a 0, 1, or 2 entry security level string.
+// ParseSecurityLevel parses a 0, 1, 2, or 3 entry security level string.
 func ParseSecurityLevel(raw string) (uint8, error) {
 	n, err := strconv.Atoi(raw)
-	if err != nil || n < 0 || n > 2 {
-		return 0, fmt.Errorf("invalid --level %q (want 0, 1, or 2)", raw)
+	if err != nil || n < 0 || n > int(LevelYubiKey) {
+		return 0, fmt.Errorf("invalid --level %q (want 0, 1, 2, or 3)", raw)
 	}
 	return uint8(n), nil
 }
 
 func entryAAD(kind Kind, entryID string) []byte {
+	return []byte("besa-entry/v1/" + string(kind) + "/" + entryID + "/level2")
+}
+
+func legacyEntryAAD(kind Kind, entryID string) []byte {
 	return []byte("secy-entry/v1/" + string(kind) + "/" + entryID + "/level2")
 }
 
@@ -112,7 +117,11 @@ func UnsealEntrySecret(kind Kind, entryID string, passphrase, blob []byte) ([]by
 	aad := append(append([]byte{}, blob[:entryHeaderLen]...), entryAAD(kind, entryID)...)
 	plain, err := gcm.Open(nil, nonce, ct, aad)
 	if err != nil {
-		return nil, ErrBadEntryPassphrase
+		legacyAAD := append(append([]byte{}, blob[:entryHeaderLen]...), legacyEntryAAD(kind, entryID)...)
+		plain, err = gcm.Open(nil, nonce, ct, legacyAAD)
+		if err != nil {
+			return nil, ErrBadEntryPassphrase
+		}
 	}
 	return plain, nil
 }

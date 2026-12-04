@@ -7,7 +7,7 @@ const (
 	dbusPath    = "/org/freedesktop/DBus"
 	dbusIface   = "org.freedesktop.DBus"
 
-	PolkitActionID = "com.termworks.secy.authenticate"
+	PolkitActionID = "com.termworks.besa.authenticate"
 )
 
 var (

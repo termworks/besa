@@ -4,8 +4,8 @@
 *.dll
 *.so
 *.dylib
-/secy
-/secy.new
+/besa
+/besa.new
 /ctaptest
 /bin
 /build

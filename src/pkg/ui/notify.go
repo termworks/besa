@@ -30,12 +30,12 @@ func post(summary, body string, urgency byte, expire int32, replaces uint32) uin
 	}
 	hints := map[string]dbus.Variant{
 		"urgency":           dbus.MakeVariant(urgency),
-		"x-dunst-stack-tag": dbus.MakeVariant("secy"),
+		"x-dunst-stack-tag": dbus.MakeVariant("besa"),
 	}
 	var id uint32
 	call := conn.Object(notifyService, notifyPath).Call(
 		notifyIface+".Notify", 0,
-		"Secy", replaces, "", summary, body, []string{}, hints, expire,
+		"Besa", replaces, "", summary, body, []string{}, hints, expire,
 	)
 	if call.Err != nil {
 		return 0

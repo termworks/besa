@@ -9,8 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/termworks/secy/src/pkg/harden"
-	"github.com/termworks/secy/src/pkg/tpm"
+	"github.com/termworks/besa/src/pkg/harden"
+	"github.com/termworks/besa/src/pkg/tpm"
 )
 
 type fakeTPM struct {
@@ -108,7 +108,7 @@ func TestCommitVaultPairCrashRecoveryAllSteps(t *testing.T) {
 				}
 				v.Close()
 
-				newPlain := []byte(`{"purpose":"secy-passwords/v1","entries":[{"name":"acct/new","password":"bmV3LXZhbA==","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
+				newPlain := []byte(`{"purpose":"besa-passwords/v1","entries":[{"name":"acct/new","password":"bmV3LXZhbA==","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]}`)
 				newVaultBytes, newTPMBlob, newKey, _, err := SealNewMaterial(tr.newMode, tr.newPass, newPlain)
 				if err != nil {
 					t.Fatal(err)

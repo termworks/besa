@@ -9,17 +9,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/termworks/secy/src/pkg/auth"
-	"github.com/termworks/secy/src/pkg/fido"
-	"github.com/termworks/secy/src/pkg/tpm"
-	"github.com/termworks/secy/src/pkg/ui"
-	"github.com/termworks/secy/src/pkg/vault"
+	"github.com/termworks/besa/src/pkg/auth"
+	"github.com/termworks/besa/src/pkg/fido"
+	"github.com/termworks/besa/src/pkg/tpm"
+	"github.com/termworks/besa/src/pkg/ui"
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 func TestBrokerEndToEndPasswordAndPasskeyLifecycle(t *testing.T) {
 	withFakeTPM(t)
 	dir := t.TempDir()
-	sockPath := filepath.Join(dir, "secy.sock")
+	sockPath := filepath.Join(dir, "besa.sock")
 	pkVault := filepath.Join(dir, "server", "vault.pkv")
 	pwVault := filepath.Join(dir, "server", "vault.pkv.passwords")
 
@@ -172,7 +172,7 @@ func TestBrokerEndToEndPasswordAndPasskeyLifecycle(t *testing.T) {
 func TestBrokerRejectsUnauthorizedPeerUIDAndDeniedAuth(t *testing.T) {
 	withFakeTPM(t)
 	dir := t.TempDir()
-	sockPath := filepath.Join(dir, "secy.sock")
+	sockPath := filepath.Join(dir, "besa.sock")
 	pkVault := filepath.Join(dir, "vault.pkv")
 	pwVault := filepath.Join(dir, "vault.pkv.passwords")
 
@@ -301,15 +301,15 @@ func TestBrokerFlagRoutingAndConflictChecks(t *testing.T) {
 }
 
 func TestRealHardwareTPMLifecycleAndBroker(t *testing.T) {
-	if os.Getenv("SECY_TEST_REAL_TPM") != "1" {
-		t.Skip("set SECY_TEST_REAL_TPM=1 on a host with /dev/tpmrm0 to run hardware TPM integration tests")
+	if os.Getenv("BESA_TEST_REAL_TPM") != "1" {
+		t.Skip("set BESA_TEST_REAL_TPM=1 on a host with /dev/tpmrm0 to run hardware TPM integration tests")
 	}
 	if err := tpm.Available(); err != nil {
 		t.Fatalf("real TPM unavailable: %v", err)
 	}
 
 	dir := t.TempDir()
-	sockPath := filepath.Join(dir, "secy.sock")
+	sockPath := filepath.Join(dir, "besa.sock")
 	pkVault := filepath.Join(dir, "vault.pkv")
 	pwVault := filepath.Join(dir, "vault.pkv.passwords")
 
