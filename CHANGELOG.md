@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.3] - 2026-12-04
+
+### <!-- 0 -->⛰️  Features
+
+- Add YubiKey recovery for level 2
+
 ## [0.3.2] - 2026-12-04
 
 ### <!-- 1 -->🐛 Bug Fixes

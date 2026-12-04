@@ -56,6 +56,8 @@ complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l unlo
 complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l level -x -a "0 1 2 3" -d "Entry security level (0=TPM, 1=PolicySigned TPM+PAM, 2=phrase, 3=YubiKey)"
 complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l recipient -x -d "Extra age recipient for init/rekey"
 complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l identity -r -d "External age/YubiKey identity file"
+complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l recover -d "Unlock level-2 entry via YubiKey without passphrase"
+complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l no-recovery -d "Omit YubiKey recovery ciphertext on level-2 entry"
 complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l pcr -x -a "7 0,7" -d "Optional TPM PCR indices"
 complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l role -x -a "yubikey recovery tpm-l0 tpm-l1" -d "Recipient role"
 complete -c besa -n "__fish_seen_subcommand_from password pw passkey pk" -l label -x -d "Machine or recipient label"

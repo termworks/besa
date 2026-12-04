@@ -127,18 +127,19 @@ type CredentialDescriptor struct {
 
 // StoredCredential holds one passkey record inside the passkey vault.
 type StoredCredential struct {
-	ID           []byte    `json:"id"`
-	Group        string    `json:"group,omitempty"`
-	RPID         string    `json:"rp_id"`
-	RPName       string    `json:"rp_name,omitempty"`
-	UserID       []byte    `json:"user_id"`
-	UserName     string    `json:"user_name,omitempty"`
-	UserDisplay  string    `json:"user_display,omitempty"`
-	PrivateKey   []byte    `json:"private_key,omitempty"`
-	Level        uint8     `json:"level,omitempty"`
-	LockedSecret []byte    `json:"locked_secret,omitempty"`
-	SignCount    uint32    `json:"sign_count"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID             []byte    `json:"id"`
+	Group          string    `json:"group,omitempty"`
+	RPID           string    `json:"rp_id"`
+	RPName         string    `json:"rp_name,omitempty"`
+	UserID         []byte    `json:"user_id"`
+	UserName       string    `json:"user_name,omitempty"`
+	UserDisplay    string    `json:"user_display,omitempty"`
+	PrivateKey     []byte    `json:"private_key,omitempty"`
+	Level          uint8     `json:"level,omitempty"`
+	LockedSecret   []byte    `json:"locked_secret,omitempty"`
+	RecoverySecret []byte    `json:"recovery_secret,omitempty"`
+	SignCount      uint32    `json:"sign_count"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // RecipientRecord describes one age recipient configured on a ModeAge vault.
@@ -157,16 +158,17 @@ type vaultContents struct {
 
 // PasswordRecord holds one password entry inside the password vault.
 type PasswordRecord struct {
-	Name         string            `json:"name"`
-	Username     string            `json:"username,omitempty"`
-	URL          string            `json:"url,omitempty"`
-	Attributes   map[string]string `json:"attributes,omitempty"`
-	ContentType  string            `json:"content_type,omitempty"`
-	Password     []byte            `json:"password,omitempty"`
-	Level        uint8             `json:"level,omitempty"`
-	LockedSecret []byte            `json:"locked_secret,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
-	UpdatedAt    time.Time         `json:"updated_at"`
+	Name           string            `json:"name"`
+	Username       string            `json:"username,omitempty"`
+	URL            string            `json:"url,omitempty"`
+	Attributes     map[string]string `json:"attributes,omitempty"`
+	ContentType    string            `json:"content_type,omitempty"`
+	Password       []byte            `json:"password,omitempty"`
+	Level          uint8             `json:"level,omitempty"`
+	LockedSecret   []byte            `json:"locked_secret,omitempty"`
+	RecoverySecret []byte            `json:"recovery_secret,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	UpdatedAt      time.Time         `json:"updated_at"`
 }
 
 type passwordVaultContents struct {
@@ -942,6 +944,7 @@ func equalCredentialSlices(a, b []StoredCredential) bool {
 			!bytes.Equal(a[i].PrivateKey, b[i].PrivateKey) ||
 			a[i].Level != b[i].Level ||
 			!bytes.Equal(a[i].LockedSecret, b[i].LockedSecret) ||
+			!bytes.Equal(a[i].RecoverySecret, b[i].RecoverySecret) ||
 			a[i].SignCount != b[i].SignCount ||
 			!a[i].CreatedAt.Equal(b[i].CreatedAt) {
 			return false
@@ -963,6 +966,7 @@ func equalPasswordSlices(a, b []PasswordRecord) bool {
 			!bytes.Equal(a[i].Password, b[i].Password) ||
 			a[i].Level != b[i].Level ||
 			!bytes.Equal(a[i].LockedSecret, b[i].LockedSecret) ||
+			!bytes.Equal(a[i].RecoverySecret, b[i].RecoverySecret) ||
 			!a[i].CreatedAt.Equal(b[i].CreatedAt) ||
 			!a[i].UpdatedAt.Equal(b[i].UpdatedAt) {
 			return false
@@ -1308,6 +1312,7 @@ func cloneCredential(c StoredCredential) StoredCredential {
 	out.UserID = append([]byte(nil), c.UserID...)
 	out.PrivateKey = append([]byte(nil), c.PrivateKey...)
 	out.LockedSecret = append([]byte(nil), c.LockedSecret...)
+	out.RecoverySecret = append([]byte(nil), c.RecoverySecret...)
 	return out
 }
 
@@ -1315,6 +1320,7 @@ func clonePasswordRecord(r PasswordRecord) PasswordRecord {
 	out := r
 	out.Password = append([]byte(nil), r.Password...)
 	out.LockedSecret = append([]byte(nil), r.LockedSecret...)
+	out.RecoverySecret = append([]byte(nil), r.RecoverySecret...)
 	if len(r.Attributes) > 0 {
 		out.Attributes = make(map[string]string, len(r.Attributes))
 		for k, v := range r.Attributes {

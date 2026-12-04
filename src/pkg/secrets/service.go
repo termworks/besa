@@ -527,12 +527,15 @@ func (s *Server) setItemSecret(path dbus.ObjectPath, sec Secret, sender dbus.Sen
 		if len(l1Locked) > 0 {
 			r.Password = nil
 			r.LockedSecret = l1Locked
+			r.RecoverySecret = nil
 		} else if len(l3Locked) > 0 {
 			r.Password = nil
 			r.LockedSecret = l3Locked
+			r.RecoverySecret = nil
 		} else {
 			r.Password = append([]byte(nil), plain...)
 			r.LockedSecret = nil
+			r.RecoverySecret = nil
 		}
 		if sec.ContentType != "" {
 			r.ContentType = sec.ContentType
@@ -657,8 +660,13 @@ func (s *Server) createItem(props map[string]dbus.Variant, sec Secret, replace b
 		if err != nil {
 			return "", "", errFailed(err.Error())
 		}
+		recov, err := s.cfg.Vault.SealLevel2Recovery(plain)
+		if err != nil {
+			return "", "", errFailed(err.Error())
+		}
 		rec.Password = nil
 		rec.LockedSecret = locked
+		rec.RecoverySecret = recov
 	} else if rec.Level == vault.LevelYubiKey {
 		locked, err := s.cfg.Vault.SealLevel3Secret(plain)
 		if err != nil {

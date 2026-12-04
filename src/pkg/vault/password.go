@@ -108,6 +108,9 @@ func ValidatePasswordRecord(r PasswordRecord, requireTimestamps bool) error {
 	if r.Level > LevelYubiKey {
 		return fmt.Errorf("invalid security level %d (want 0, 1, 2, or 3)", r.Level)
 	}
+	if len(r.RecoverySecret) > 0 && r.Level != LevelTPMPAMPhrase {
+		return fmt.Errorf("level-%d stored password must not carry recovery_secret", r.Level)
+	}
 	if len(r.LockedSecret) > 0 {
 		if r.Level == LevelTPMOnly {
 			return errors.New("level-0 stored password must not carry locked_secret")
@@ -141,6 +144,7 @@ func MarshalPasswordExport(r PasswordRecord) ([]byte, error) {
 	}
 	clean := clonePasswordRecord(r)
 	clean.LockedSecret = nil
+	clean.RecoverySecret = nil
 	if err := ValidatePasswordRecord(clean, false); err != nil {
 		return nil, err
 	}

@@ -15,7 +15,7 @@ Set per entry with `--level` on `add`/`generate`/`edit` or change anytime with `
 |---|---|---|
 | `0` (default) | **TPM L0 (`age1pq1...`) + YubiKey** | Instant unlock — API keys, scripts |
 | `1` | **TPM L1 (`PolicySigned`, PAM gaze/fprintd) + YubiKey** | Separate ciphertext; TPM enforces root Polkit signature after PAM |
-| `2` | **Per-entry passphrase + PAM** | Inner AES-256-GCM; stops even root + TPM |
+| `2` | **Per-entry passphrase + PAM** | Inner AES-256-GCM (+ YubiKey PQ `age` recovery via `--recover`); stops even root + TPM |
 | `3` | **YubiKey-only PQ `age`** | No TPM recipient — physical YubiKey required |
 
 ## Usage

@@ -97,6 +97,7 @@ func (s *credentialService) sealPasswordByLevel(v *vault.Vault, rec *vault.Passw
 	case vault.LevelTPMOnly:
 		rec.Password = append([]byte(nil), plain...)
 		rec.LockedSecret = nil
+		rec.RecoverySecret = nil
 		return entryPass, nil
 	case vault.LevelTPMPAM:
 		if v.Mode() == vault.ModeAge {
@@ -106,10 +107,12 @@ func (s *credentialService) sealPasswordByLevel(v *vault.Vault, rec *vault.Passw
 			}
 			rec.Password = nil
 			rec.LockedSecret = locked
+			rec.RecoverySecret = nil
 			return entryPass, nil
 		}
 		rec.Password = append([]byte(nil), plain...)
 		rec.LockedSecret = nil
+		rec.RecoverySecret = nil
 		return entryPass, nil
 	case vault.LevelTPMPAMPhrase:
 		if len(entryPass) == 0 {
@@ -123,8 +126,16 @@ func (s *credentialService) sealPasswordByLevel(v *vault.Vault, rec *vault.Passw
 		if err != nil {
 			return entryPass, err
 		}
+		var recovery []byte
+		if !opts.noRecovery {
+			recovery, err = v.SealLevel2Recovery(plain)
+			if err != nil {
+				return entryPass, err
+			}
+		}
 		rec.Password = nil
 		rec.LockedSecret = locked
+		rec.RecoverySecret = recovery
 		return entryPass, nil
 	case vault.LevelYubiKey:
 		locked, err := v.SealLevel3Secret(plain)
@@ -133,6 +144,7 @@ func (s *credentialService) sealPasswordByLevel(v *vault.Vault, rec *vault.Passw
 		}
 		rec.Password = nil
 		rec.LockedSecret = locked
+		rec.RecoverySecret = nil
 		return entryPass, nil
 	default:
 		return entryPass, fmt.Errorf("invalid security level %d", rec.Level)
@@ -154,6 +166,17 @@ func (s *credentialService) unsealPasswordByLevel(v *vault.Vault, rec *vault.Pas
 		}
 		return append([]byte(nil), rec.Password...), nil, nil
 	case vault.LevelTPMPAMPhrase:
+		if opts.recover {
+			ids, err := s.loadAgeIdentities(opts, true)
+			if err != nil {
+				return nil, nil, err
+			}
+			plain, err := v.UnsealLevel2Recovery(rec.RecoverySecret, ids)
+			if err != nil {
+				return nil, nil, err
+			}
+			return plain, nil, nil
+		}
 		ep, err := s.readEntryPassphrase(opts.entryPassFD, false, rec.Name)
 		if err != nil {
 			return nil, nil, err
@@ -184,6 +207,7 @@ func (s *credentialService) sealPasskeyByLevel(v *vault.Vault, cred *vault.Store
 	case vault.LevelTPMOnly:
 		cred.PrivateKey = append([]byte(nil), plainKey...)
 		cred.LockedSecret = nil
+		cred.RecoverySecret = nil
 		return entryPass, nil
 	case vault.LevelTPMPAM:
 		if v.Mode() == vault.ModeAge {
@@ -193,10 +217,12 @@ func (s *credentialService) sealPasskeyByLevel(v *vault.Vault, cred *vault.Store
 			}
 			cred.PrivateKey = nil
 			cred.LockedSecret = locked
+			cred.RecoverySecret = nil
 			return entryPass, nil
 		}
 		cred.PrivateKey = append([]byte(nil), plainKey...)
 		cred.LockedSecret = nil
+		cred.RecoverySecret = nil
 		return entryPass, nil
 	case vault.LevelTPMPAMPhrase:
 		if len(entryPass) == 0 {
@@ -210,8 +236,16 @@ func (s *credentialService) sealPasskeyByLevel(v *vault.Vault, cred *vault.Store
 		if err != nil {
 			return entryPass, err
 		}
+		var recovery []byte
+		if !opts.noRecovery {
+			recovery, err = v.SealLevel2Recovery(plainKey)
+			if err != nil {
+				return entryPass, err
+			}
+		}
 		cred.PrivateKey = nil
 		cred.LockedSecret = locked
+		cred.RecoverySecret = recovery
 		return entryPass, nil
 	case vault.LevelYubiKey:
 		locked, err := v.SealLevel3Secret(plainKey)
@@ -220,6 +254,7 @@ func (s *credentialService) sealPasskeyByLevel(v *vault.Vault, cred *vault.Store
 		}
 		cred.PrivateKey = nil
 		cred.LockedSecret = locked
+		cred.RecoverySecret = nil
 		return entryPass, nil
 	default:
 		return entryPass, fmt.Errorf("invalid security level %d", cred.Level)
@@ -241,6 +276,17 @@ func (s *credentialService) unsealPasskeyByLevel(v *vault.Vault, cred *vault.Sto
 		}
 		return append([]byte(nil), cred.PrivateKey...), nil, nil
 	case vault.LevelTPMPAMPhrase:
+		if opts.recover {
+			ids, err := s.loadAgeIdentities(opts, true)
+			if err != nil {
+				return nil, nil, err
+			}
+			plain, err := v.UnsealLevel2Recovery(cred.RecoverySecret, ids)
+			if err != nil {
+				return nil, nil, err
+			}
+			return plain, nil, nil
+		}
 		ep, err := s.readEntryPassphrase(opts.entryPassFD, false, cred.RPID)
 		if err != nil {
 			return nil, nil, err

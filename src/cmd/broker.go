@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/termworks/besa/src/pkg/agevault"
 	"github.com/termworks/besa/src/pkg/auth"
 	"github.com/termworks/besa/src/pkg/harden"
 	"github.com/termworks/besa/src/pkg/ui"
@@ -64,6 +65,8 @@ type brokerRequest struct {
 	Role          string   `json:"role,omitempty"`
 	Label         string   `json:"label,omitempty"`
 	NoTPM         bool     `json:"no_tpm,omitempty"`
+	Recover       bool     `json:"recover,omitempty"`
+	NoRecovery    bool     `json:"no_recovery,omitempty"`
 	WantBackup    bool     `json:"want_backup,omitempty"`
 }
 
@@ -413,6 +416,8 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 		role:          req.Role,
 		label:         req.Label,
 		noTPM:         req.NoTPM,
+		recover:       req.Recover,
+		noRecovery:    req.NoRecovery,
 	}
 	if opts.genLength == 0 {
 		opts.genLength = 24
@@ -636,6 +641,8 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		Role:       opts.role,
 		Label:      opts.label,
 		NoTPM:      opts.noTPM,
+		Recover:    opts.recover,
+		NoRecovery: opts.noRecovery,
 		WantBackup: opts.backupPath != "",
 	}
 	defer req.zeroSecrets()
@@ -646,6 +653,10 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 			return fmt.Errorf("reading identity file %q: %w", opts.identityPath, err)
 		}
 		req.IdentityBytes = rawID
+	} else if defID := agevault.DefaultIdentityPath(); defID != "" {
+		if rawID, err := os.ReadFile(defID); err == nil {
+			req.IdentityBytes = rawID
+		}
 	}
 
 	if opts.inputPath != "" {
@@ -797,9 +808,13 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 				if eInfo.Level >= vault.LevelTPMPAM {
 					mayNeedPAM = true
 				}
-				if eInfo.Level == vault.LevelTPMPAMPhrase {
+				if eInfo.Level == vault.LevelTPMPAMPhrase && !opts.recover {
 					needEntryPass = true
 					confirmEntryPass = false
+				}
+				if eInfo.Level == vault.LevelTPMPAMPhrase && opts.recover && (action == "mv" || action == "cp") {
+					needEntryPass = true
+					confirmEntryPass = true
 				}
 			}
 		}
@@ -943,8 +958,22 @@ func runBrokerEditPassword(svc *credentialService, socketPath string, opts crede
 		_ = json.Unmarshal(eResp.Stdout, &eInfo)
 	}
 
+	var idBytes []byte
+	if opts.identityPath != "" {
+		rawID, err := os.ReadFile(opts.identityPath)
+		if err != nil {
+			return fmt.Errorf("reading identity file %q: %w", opts.identityPath, err)
+		}
+		idBytes = rawID
+	} else if defID := agevault.DefaultIdentityPath(); defID != "" {
+		if rawID, err := os.ReadFile(defID); err == nil {
+			idBytes = rawID
+		}
+	}
+	defer harden.Zero(idBytes)
+
 	if eInfo.Exists {
-		if eInfo.Level == vault.LevelTPMPAMPhrase {
+		if eInfo.Level == vault.LevelTPMPAMPhrase && !opts.recover {
 			entryPass, err = svc.readEntryPassphrase(opts.entryPassFD, false, name)
 			if err != nil {
 				return err
@@ -956,11 +985,13 @@ func runBrokerEditPassword(svc *credentialService, socketPath string, opts crede
 			defer stopAgent()
 		}
 		showResp, err := brokerCall(socketPath, brokerRequest{
-			Kind:       string(vault.KindPassword),
-			Action:     "show",
-			Selector:   name,
-			Passphrase: vaultPass,
-			EntryPass:  entryPass,
+			Kind:          string(vault.KindPassword),
+			Action:        "show",
+			Selector:      name,
+			Passphrase:    vaultPass,
+			EntryPass:     entryPass,
+			Recover:       opts.recover,
+			IdentityBytes: idBytes,
 		})
 		if err != nil {
 			return err
@@ -1008,6 +1039,7 @@ func runBrokerEditPassword(svc *credentialService, socketPath string, opts crede
 		LevelSet:   saveLevelSet,
 		Multiline:  true,
 		Replace:    eInfo.Exists,
+		NoRecovery: opts.noRecovery,
 		Passphrase: vaultPass,
 		EntryPass:  entryPass,
 		InputBytes: clean,
