@@ -75,10 +75,10 @@ Then install the binary where the user unit looks for it
 
 ```sh
 # from a clone
-go build -o secy . && install -m755 secy ~/.local/bin/
+go build -o secy ./src && install -m755 secy ~/.local/bin/
 
 # or, without cloning
-GOBIN=~/.local/bin go install github.com/termworks/secy@latest
+GOBIN=~/.local/bin go install github.com/termworks/secy/src@latest
 ```
 
 `go install` writes to `GOBIN`, or to `$(go env GOPATH)/bin` if that is
@@ -282,7 +282,7 @@ printed as `v0.1.0` anyway):
 ```sh
 go build -ldflags "-X main.version=v0.1.0 \
   -X main.commit=$(git rev-parse --short HEAD) \
-  -X main.commitDate=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%d --format=%cd)" -o secy .
+  -X main.commitDate=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%d --format=%cd)" -o secy ./src -o secy .
 ```
 
 ## Security model
@@ -389,12 +389,12 @@ closed is the right default for a vault that unlocks itself at login.
 
 ## Testing
 
-`cmd/ctaptest` is an independent CTAP2 client. It deliberately redefines the
+`src/ctaptest` is an independent CTAP2 client. It deliberately redefines the
 wire structs rather than importing the daemon's, so an encoding mistake cannot
 cancel itself out across both sides.
 
 ```sh
-go build -o secy . && go build -o ctaptest ./cmd/ctaptest
+go build -o secy ./src && go build -o ctaptest ./src/ctaptest
 ./secy -vault /tmp/test.pkv -auto-approve -passphrase-fd 0 <<< 'testpass123' &
 ./ctaptest /dev/hidrawN        # the daemon logs which node it became
 ```
