@@ -34,6 +34,7 @@ type passkeyMetadata struct {
 	UserID      []byte    `json:"user_id"`
 	UserName    string    `json:"user_name,omitempty"`
 	UserDisplay string    `json:"user_display,omitempty"`
+	Level       uint8     `json:"level"`
 	SignCount   uint32    `json:"sign_count"`
 	CreatedAt   time.Time `json:"created_at"`
 }
@@ -46,6 +47,7 @@ func toPasskeyMetadata(c storedCredential) passkeyMetadata {
 		UserID:      append([]byte(nil), c.UserID...),
 		UserName:    c.UserName,
 		UserDisplay: c.UserDisplay,
+		Level:       c.Level,
 		SignCount:   c.SignCount,
 		CreatedAt:   c.CreatedAt,
 	}
@@ -79,15 +81,24 @@ func validatePasskeyRecord(c storedCredential) error {
 	if err := validateTextField("user_display", c.UserDisplay, maxFieldBytes, true); err != nil {
 		return err
 	}
-	if len(c.PrivateKey) == 0 {
-		return errors.New("passkey private_key must not be empty")
+	if c.Level > levelTPMPAMPhrase {
+		return fmt.Errorf("invalid security level %d (want 0, 1, or 2)", c.Level)
 	}
-	priv, err := parsePrivateKey(c.PrivateKey)
-	if err != nil {
-		return fmt.Errorf("invalid passkey private_key: %w", err)
-	}
-	if err := verifyECDSAP256Consistency(priv); err != nil {
-		return fmt.Errorf("invalid passkey private_key: %w", err)
+	if c.Level == levelTPMPAMPhrase && len(c.LockedSecret) > 0 {
+		if len(c.PrivateKey) > 0 {
+			return errors.New("level-2 stored passkey must not carry plaintext private_key")
+		}
+	} else {
+		if len(c.PrivateKey) == 0 {
+			return errors.New("passkey private_key must not be empty")
+		}
+		priv, err := parsePrivateKey(c.PrivateKey)
+		if err != nil {
+			return fmt.Errorf("invalid passkey private_key: %w", err)
+		}
+		if err := verifyECDSAP256Consistency(priv); err != nil {
+			return fmt.Errorf("invalid passkey private_key: %w", err)
+		}
 	}
 	if c.CreatedAt.IsZero() {
 		return errors.New("passkey created_at must not be zero")
@@ -119,14 +130,19 @@ func verifyECDSAP256Consistency(priv *ecdsa.PrivateKey) error {
 }
 
 func marshalPasskeyExport(c storedCredential) ([]byte, error) {
-	if err := validatePasskeyRecord(c); err != nil {
+	if len(c.PrivateKey) == 0 {
+		return nil, errors.New("cannot export passkey record without unlocked private_key")
+	}
+	clean := cloneCredential(c)
+	clean.LockedSecret = nil
+	if err := validatePasskeyRecord(clean); err != nil {
 		return nil, err
 	}
 	env := passkeyExportEnvelope{
 		Format:  recordExportFormat,
 		Version: recordExportVersion,
 		Kind:    string(kindPasskey),
-		Record:  cloneCredential(c),
+		Record:  clean,
 	}
 	out, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {

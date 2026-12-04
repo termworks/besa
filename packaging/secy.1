@@ -95,13 +95,19 @@ Talk to a \fBsecy serve --broker\fR Unix socket (auto-detects \fI/run/secy/secy.
 Force direct local vault access instead of connecting to the broker socket.
 .TP
 .BI \-\-unlock " MODE"
-Unlock mode for \fBinit\fR: \fBpassphrase\fR, \fBtpm\fR, or \fBtpm+passphrase\fR.
+Unlock mode for \fBinit\fR: \fBtpm\fR (default), \fBpassphrase\fR, or \fBtpm+passphrase\fR.
+.TP
+.BI \-\-level " 0|1|2"
+Per-entry security level on \fBadd\fR/\fBimport\fR: \fB0\fR (TPM only, default), \fB1\fR (TPM + PAM/Polkit), or \fB2\fR (TPM + PAM/Polkit + per-entry passphrase).
 .TP
 .BI \-\-passphrase-fd " N"
 Read current vault or backup passphrase from file descriptor \fIN\fR.
 .TP
 .BI \-\-new-passphrase-fd " N"
 Read replacement passphrase for \fBrekey\fR from file descriptor \fIN\fR.
+.TP
+.BI \-\-entry-passphrase-fd " N"
+Read level-2 per-entry passphrase from file descriptor \fIN\fR.
 .TP
 .BI \-\-input " FILE"
 Input JSON record (\fB\-\fR for stdin) or backup file.
@@ -163,7 +169,10 @@ Deny FIDO2 requests when the fingerprint sensor is unusable.
 Daemon consent mode: \fBprompt\fR (default) or \fBfingerprint\fR.
 .TP
 .BI \-uv-grace " DURATION"
-Reuse a recent fingerprint scan for repeat FIDO2 assertions from the same site (default 5s).
+Reuse a recent scan for repeat FIDO2 assertions from the same site (default 5s).
+.TP
+.BI \-default-level " 0|1|2"
+Default security level assigned to browser-registered passkeys (default 0).
 .TP
 .B \-mlock
 Lock process memory so decrypted keys cannot be written to swap (default true).

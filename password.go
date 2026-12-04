@@ -34,6 +34,7 @@ type passwordMetadata struct {
 	Name      string    `json:"name"`
 	Username  string    `json:"username,omitempty"`
 	URL       string    `json:"url,omitempty"`
+	Level     uint8     `json:"level"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -43,6 +44,7 @@ func toPasswordMetadata(r passwordRecord) passwordMetadata {
 		Name:      r.Name,
 		Username:  r.Username,
 		URL:       r.URL,
+		Level:     r.Level,
 		CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt,
 	}
@@ -76,11 +78,20 @@ func validatePasswordRecord(r passwordRecord, requireTimestamps bool) error {
 	if err := validateTextField("url", r.URL, maxFieldBytes, true); err != nil {
 		return err
 	}
-	if len(r.Password) == 0 {
-		return errors.New("password must not be empty")
+	if r.Level > levelTPMPAMPhrase {
+		return fmt.Errorf("invalid security level %d (want 0, 1, or 2)", r.Level)
 	}
-	if len(r.Password) > maxPasswordBytes {
-		return fmt.Errorf("password exceeds maximum length of %d bytes", maxPasswordBytes)
+	if r.Level == levelTPMPAMPhrase && len(r.LockedSecret) > 0 {
+		if len(r.Password) > 0 {
+			return errors.New("level-2 stored password must not carry plaintext password")
+		}
+	} else {
+		if len(r.Password) == 0 {
+			return errors.New("password must not be empty")
+		}
+		if len(r.Password) > maxPasswordBytes {
+			return fmt.Errorf("password exceeds maximum length of %d bytes", maxPasswordBytes)
+		}
 	}
 	if requireTimestamps {
 		if r.CreatedAt.IsZero() {
@@ -94,14 +105,19 @@ func validatePasswordRecord(r passwordRecord, requireTimestamps bool) error {
 }
 
 func marshalPasswordExport(r passwordRecord) ([]byte, error) {
-	if err := validatePasswordRecord(r, false); err != nil {
+	if len(r.Password) == 0 {
+		return nil, errors.New("cannot export password record without unlocked password bytes")
+	}
+	clean := clonePasswordRecord(r)
+	clean.LockedSecret = nil
+	if err := validatePasswordRecord(clean, false); err != nil {
 		return nil, err
 	}
 	env := passwordExportEnvelope{
 		Format:  recordExportFormat,
 		Version: recordExportVersion,
 		Kind:    string(kindPassword),
-		Record:  clonePasswordRecord(r),
+		Record:  clean,
 	}
 	out, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {

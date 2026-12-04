@@ -134,23 +134,36 @@ secy password rekey --new-passphrase-fd 3 tpm+passphrase
 Both `secy password` and `secy passkey` share the exact same lifecycle actions
 (`init`, `add`, `list`, `get`, `delete`, `rekey`, `backup`, `restore`) plus the
 aliases `export` (`get --json`) and `import` (`add --input FILE`). Options must
-precede positional arguments. Every management action requires a fresh
-fingerprint check and fails closed when hardware is unavailable.
+precede positional arguments.
+
+### Per-entry security levels (`--level=0|1|2`)
+
+TPM sealing is the default storage layer (`secy password init` / `secy passkey init`
+default to `--unlock tpm`). Each individual password or passkey carries its own
+security level:
+
+| Level | Protection | Behavior |
+|---|---|---|
+| `--level=0` (default) | **TPM only** | No interactive prompt — ideal for API keys and scripts |
+| `--level=1` | **TPM + PAM (Polkit)** | Fresh Polkit/PAM check (`/etc/pam.d/polkit-1`: e.g. `gaze` → `fprintd` → `unix`) |
+| `--level=2` | **TPM + PAM + passphrase** | Fresh Polkit/PAM check **plus** a per-entry passphrase encrypting that entry's secret inside the vault |
 
 ```sh
-# Initialize either kind with identical unlock options
-secy password init --unlock tpm
-secy passkey init --unlock tpm
+# Initialize either vault (defaults to --unlock tpm)
+secy password init
+secy passkey init
 
-# Passwords
-secy password add --username trim --url https://example.com example/personal
+# Passwords with per-entry security levels
+secy password add api/openai                                    # level 0 (TPM only)
+secy password add --level=1 --username trim example/personal    # level 1 (TPM + PAM)
+secy password add --level=2 root/recovery                       # level 2 (TPM + PAM + entry passphrase)
 secy password list
 secy password list --json
-secy password get example/personal
-secy password get --json --output password-record.json example/personal
+secy password get api/openai                                    # instant, no PAM prompt
+secy password get example/personal                              # triggers Polkit/PAM
+secy password get root/recovery                                 # triggers Polkit/PAM + entry passphrase
 secy password export --output password-record.json example/personal
-secy password import --input password-record.json
-secy password add --replace --username trim example/personal
+secy password import --level=1 --input password-record.json
 secy password delete example/personal
 
 # Passkeys (add/get import and export complete records including private keys)
@@ -158,9 +171,8 @@ secy passkey list
 secy passkey list --json
 secy passkey get --output passkey-record.json CREDENTIAL_ID
 secy passkey export --output passkey-record.json CREDENTIAL_ID
-secy passkey add --input passkey-record.json
-secy passkey import --input passkey-record.json
-secy passkey add --replace --input passkey-record.json
+secy passkey add --level=1 --input passkey-record.json
+secy passkey import --level=2 --input passkey-record.json
 secy passkey delete CREDENTIAL_ID
 secy passkey delete --all dash.example.com
 

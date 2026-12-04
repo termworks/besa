@@ -73,6 +73,7 @@
               --replace-fail "%h/.local/bin/secy" "$out/bin/secy"
             install -Dm644 packaging/70-uhid-uaccess.rules "$out/lib/udev/rules.d/70-uhid-uaccess.rules"
             install -Dm644 packaging/70-tpmrm-uaccess.rules "$out/lib/udev/rules.d/70-tpmrm-uaccess.rules"
+            install -Dm644 packaging/com.termworks.secy.policy "$out/share/polkit-1/actions/com.termworks.secy.policy"
           '';
           doInstallCheck = true;
           nativeInstallCheckInputs = [ pkgs.binutils ];

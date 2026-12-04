@@ -73,7 +73,7 @@ func TestPasswordCRUDExportImportAndValidation(t *testing.T) {
 
 	h := newTestHarness(true)
 	h.fds[3] = "vault-master-pass-1\n"
-	if code, _, stderr := h.run("password", "init", "--vault", vaultPath, "--passphrase-fd", "3"); code != 0 {
+	if code, _, stderr := h.run("password", "init", "--vault", vaultPath, "--unlock", "passphrase", "--passphrase-fd", "3"); code != 0 {
 		t.Fatalf("init: %s", stderr)
 	}
 
@@ -208,7 +208,7 @@ func TestPasskeyExportImportRoundTripAndSigning(t *testing.T) {
 	}
 
 	// Init destination vault and import record.
-	if code, _, stderr := h.run("passkey", "init", "--vault", dstVault, "--passphrase-fd", "4"); code != 0 {
+	if code, _, stderr := h.run("passkey", "init", "--vault", dstVault, "--unlock", "passphrase", "--passphrase-fd", "4"); code != 0 {
 		t.Fatalf("dst init: %s", stderr)
 	}
 	if code, _, stderr := h.run("passkey", "add", "--vault", dstVault, "--passphrase-fd", "4",
@@ -254,7 +254,7 @@ func TestPasskeyImportRejectsMalformedAndMultiConflict(t *testing.T) {
 	vaultPath := filepath.Join(dir, "pk.pkv")
 	h := newTestHarness(true)
 	h.fds[3] = "master-pass-123\n"
-	if code, _, stderr := h.run("passkey", "init", "--vault", vaultPath, "--passphrase-fd", "3"); code != 0 {
+	if code, _, stderr := h.run("passkey", "init", "--vault", vaultPath, "--unlock", "passphrase", "--passphrase-fd", "3"); code != 0 {
 		t.Fatalf("init: %s", stderr)
 	}
 
@@ -445,19 +445,26 @@ func TestRekeyAllTransitionsAndBackupRestore(t *testing.T) {
 	}
 }
 
-func TestAuthFailClosedBlocksAllOperations(t *testing.T) {
+func TestAuthFailClosedBlocksProtectedOperations(t *testing.T) {
 	withFakeTPM(t)
 	dir := t.TempDir()
 	vaultPath := filepath.Join(dir, "auth-pw.pkv")
 
 	okH := newTestHarness(true)
 	okH.fds[3] = "auth-pass-123\n"
-	okH.fds[4] = "top-secret\n"
-	if code, _, stderr := okH.run("password", "init", "--vault", vaultPath, "--passphrase-fd", "3"); code != 0 {
+	okH.fds[4] = "top-secret-l1\n"
+	okH.fds[6] = "entry-secret-pass-99\n"
+	if code, _, stderr := okH.run("password", "init", "--vault", vaultPath, "--unlock", "passphrase", "--passphrase-fd", "3"); code != 0 {
 		t.Fatalf("init: %s", stderr)
 	}
-	if code, _, stderr := okH.run("password", "add", "--vault", vaultPath, "--passphrase-fd", "3", "--password-fd", "4", "k"); code != 0 {
-		t.Fatalf("add: %s", stderr)
+	if code, _, stderr := okH.run("password", "add", "--vault", vaultPath, "--passphrase-fd", "3", "--password-fd", "4", "--level", "0", "k0"); code != 0 {
+		t.Fatalf("add l0: %s", stderr)
+	}
+	if code, _, stderr := okH.run("password", "add", "--vault", vaultPath, "--passphrase-fd", "3", "--password-fd", "4", "--level", "1", "k1"); code != 0 {
+		t.Fatalf("add l1: %s", stderr)
+	}
+	if code, _, stderr := okH.run("password", "add", "--vault", vaultPath, "--passphrase-fd", "3", "--password-fd", "4", "--level", "2", "--entry-passphrase-fd", "6", "k2"); code != 0 {
+		t.Fatalf("add l2: %s", stderr)
 	}
 	bakPath := filepath.Join(dir, "ok.backup")
 	if code, _, stderr := okH.run("password", "backup", "--vault", vaultPath, "--passphrase-fd", "3", "--output", bakPath); code != 0 {
@@ -469,7 +476,7 @@ func TestAuthFailClosedBlocksAllOperations(t *testing.T) {
 		err  error
 	}{
 		{"no-match", nil},
-		{"hardware-unavailable", errNoFingerprintHardware},
+		{"polkit-unavailable", errPolkitUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			denyH := newTestHarness(false)
@@ -477,18 +484,30 @@ func TestAuthFailClosedBlocksAllOperations(t *testing.T) {
 			denyH.fds[3] = "auth-pass-123\n"
 			denyH.fds[4] = "new-secret\n"
 			denyH.fds[5] = "new-pass-456\n"
+			denyH.fds[6] = "entry-secret-pass-99\n"
 
-			newVault := filepath.Join(dir, "denied-"+tc.name+".pkv")
+			// Level-0 reads and metadata listings succeed without PAM.
+			if code, out, stderr := denyH.run("password", "get", "--vault", vaultPath, "--passphrase-fd", "3", "k0"); code != 0 || out != "top-secret-l1" {
+				t.Fatalf("level-0 get should not require PAM: code=%d out=%q err=%s", code, out, stderr)
+			}
+			if code, _, stderr := denyH.run("password", "list", "--vault", vaultPath, "--passphrase-fd", "3"); code != 0 {
+				t.Fatalf("list should not require PAM: %s", stderr)
+			}
+			if denyH.auth.calls != 0 {
+				t.Fatalf("level-0/list invoked verifier %d times, want 0", denyH.auth.calls)
+			}
+
 			outFile := filepath.Join(dir, "denied-out-"+tc.name+".json")
 			bakOut := filepath.Join(dir, "denied-bak-"+tc.name+".backup")
 			restoreDst := filepath.Join(dir, "denied-restore-"+tc.name+".pkv")
 
+			// Level-1 and level-2 operations fail closed when PAM denies or errors.
 			cmds := [][]string{
-				{"password", "init", "--vault", newVault, "--unlock", "tpm"},
-				{"password", "add", "--vault", vaultPath, "--passphrase-fd", "3", "--password-fd", "4", "k2"},
-				{"password", "list", "--vault", vaultPath, "--passphrase-fd", "3"},
-				{"password", "get", "--vault", vaultPath, "--passphrase-fd", "3", "--output", outFile, "k"},
-				{"password", "delete", "--vault", vaultPath, "--passphrase-fd", "3", "--yes", "k"},
+				{"password", "get", "--vault", vaultPath, "--passphrase-fd", "3", "--output", outFile, "k1"},
+				{"password", "get", "--vault", vaultPath, "--passphrase-fd", "3", "--entry-passphrase-fd", "6", "--output", outFile, "k2"},
+				{"password", "add", "--vault", vaultPath, "--passphrase-fd", "3", "--password-fd", "4", "--replace", "k1"},
+				{"password", "delete", "--vault", vaultPath, "--passphrase-fd", "3", "--yes", "k1"},
+				{"password", "delete", "--vault", vaultPath, "--passphrase-fd", "3", "--yes", "k2"},
 				{"password", "rekey", "--vault", vaultPath, "--passphrase-fd", "3", "--new-passphrase-fd", "5", "passphrase"},
 				{"password", "backup", "--vault", vaultPath, "--passphrase-fd", "3", "--output", bakOut},
 				{"password", "restore", "--vault", restoreDst, "--passphrase-fd", "3", "--input", bakPath},
@@ -502,12 +521,171 @@ func TestAuthFailClosedBlocksAllOperations(t *testing.T) {
 					t.Errorf("denied auth wrote stdout on %v: %q", cmd, stdout)
 				}
 			}
-			for _, p := range []string{newVault, tpmBlobPath(newVault), outFile, bakOut, restoreDst} {
+			for _, p := range []string{outFile, bakOut, restoreDst} {
 				if _, err := os.Stat(p); !os.IsNotExist(err) {
 					t.Errorf("denied auth created file %s", p)
 				}
 			}
 		})
+	}
+}
+
+func TestPerEntrySecurityLevelsPasswordAndPasskey(t *testing.T) {
+	withFakeTPM(t)
+	dir := t.TempDir()
+	pwVault := filepath.Join(dir, "levels-pw.pkv")
+	pkVault := filepath.Join(dir, "levels-pk.pkv")
+
+	h := newTestHarness(true)
+	// Default init uses TPM unlock.
+	if code, _, stderr := h.run("password", "init", "--vault", pwVault); code != 0 {
+		t.Fatalf("password init default tpm: %s", stderr)
+	}
+	if mode, err := readVaultHeader(pwVault); err != nil || mode != modeTPM {
+		t.Fatalf("default init mode = (%v, %v), want tpm", mode, err)
+	}
+
+	// Add level 0 (default), level 1, and level 2 passwords.
+	h.fds[4] = "api-key-val\n"
+	if code, _, stderr := h.run("password", "add", "--vault", pwVault, "--password-fd", "4", "api/l0"); code != 0 {
+		t.Fatalf("add l0: %s", stderr)
+	}
+	h.fds[4] = "bank-pw-val\n"
+	if code, _, stderr := h.run("password", "add", "--vault", pwVault, "--password-fd", "4", "--level", "1", "bank/l1"); code != 0 {
+		t.Fatalf("add l1: %s", stderr)
+	}
+	h.fds[4] = "root-ca-secret\n"
+	h.fds[6] = "entry-phrase-alpha\n"
+	if code, _, stderr := h.run("password", "add", "--vault", pwVault, "--password-fd", "4", "--level", "2", "--entry-passphrase-fd", "6", "root/l2"); code != 0 {
+		t.Fatalf("add l2: %s", stderr)
+	}
+	if h.auth.calls != 0 {
+		t.Fatalf("adding new records called PAM %d times, want 0", h.auth.calls)
+	}
+
+	// Verify level-2 plaintext is sealed inside the decrypted vault.
+	v, err := openTypedVault(pwVault, kindPassword, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2Rec, err := v.getPassword("root/l2")
+	if err != nil {
+		v.close()
+		t.Fatal(err)
+	}
+	if len(l2Rec.Password) != 0 || len(l2Rec.LockedSecret) == 0 || l2Rec.Level != levelTPMPAMPhrase {
+		v.close()
+		t.Fatalf("level-2 record not sealed: pwLen=%d lockedLen=%d level=%d", len(l2Rec.Password), len(l2Rec.LockedSecret), l2Rec.Level)
+	}
+	// AAD binding rejects swapping LockedSecret onto another entry name.
+	if _, err := unsealEntrySecret(kindPassword, "wrong/name", []byte("entry-phrase-alpha"), l2Rec.LockedSecret); err == nil {
+		v.close()
+		t.Fatal("unsealEntrySecret accepted mismatched entry name")
+	}
+	v.close()
+
+	// Level 0 get uses TPM only (0 PAM calls).
+	code, out, stderr := h.run("password", "get", "--vault", pwVault, "api/l0")
+	if code != 0 || out != "api-key-val" || h.auth.calls != 0 {
+		t.Fatalf("l0 get = (%d, %q, %q) calls=%d", code, out, stderr, h.auth.calls)
+	}
+
+	// Level 1 get requires PAM.
+	code, out, stderr = h.run("password", "get", "--vault", pwVault, "bank/l1")
+	if code != 0 || out != "bank-pw-val" || h.auth.calls != 1 {
+		t.Fatalf("l1 get = (%d, %q, %q) calls=%d", code, out, stderr, h.auth.calls)
+	}
+
+	// Level 2 get requires PAM + correct entry passphrase.
+	h.fds[6] = "wrong-entry-phrase\n"
+	if code, out, _ := h.run("password", "get", "--vault", pwVault, "--entry-passphrase-fd", "6", "root/l2"); code == 0 || out != "" {
+		t.Fatalf("l2 get accepted wrong passphrase: code=%d out=%q", code, out)
+	}
+	h.fds[6] = "entry-phrase-alpha\n"
+	code, out, stderr = h.run("password", "get", "--vault", pwVault, "--entry-passphrase-fd", "6", "root/l2")
+	if code != 0 || out != "root-ca-secret" {
+		t.Fatalf("l2 get = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// Export and re-import level-2 password preserves level 2 and re-seals under new entry passphrase.
+	l2Export := filepath.Join(dir, "l2-pw.json")
+	if code, _, stderr := h.run("password", "export", "--vault", pwVault, "--entry-passphrase-fd", "6", "--output", l2Export, "root/l2"); code != 0 {
+		t.Fatalf("l2 export: %s", stderr)
+	}
+	if code, _, stderr := h.run("password", "delete", "--vault", pwVault, "--yes", "root/l2"); code != 0 {
+		t.Fatalf("l2 delete: %s", stderr)
+	}
+	h.fds[7] = "entry-phrase-beta\n"
+	if code, _, stderr := h.run("password", "import", "--vault", pwVault, "--entry-passphrase-fd", "7", "--input", l2Export); code != 0 {
+		t.Fatalf("l2 import: %s", stderr)
+	}
+	code, out, stderr = h.run("password", "get", "--vault", pwVault, "--entry-passphrase-fd", "7", "root/l2")
+	if code != 0 || out != "root-ca-secret" {
+		t.Fatalf("post-import l2 get = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// Passkey levels 0, 1, and 2 in TPM vault.
+	if code, _, stderr := h.run("passkey", "init", "--vault", pkVault); code != 0 {
+		t.Fatalf("passkey init default tpm: %s", stderr)
+	}
+	cred := storedCredential{
+		ID:         bytes.Repeat([]byte{0x5e}, 32),
+		RPID:       "level2.test",
+		UserID:     []byte("uid-l2"),
+		UserName:   "alice",
+		PrivateKey: testPrivateKey(t),
+		CreatedAt:  time.Now().UTC().Truncate(time.Second),
+	}
+	pkRaw, err := marshalPasskeyExport(cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkFile := filepath.Join(dir, "pk-l2-in.json")
+	if err := os.WriteFile(pkFile, pkRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.fds[6] = "pk-entry-phrase-1\n"
+	if code, _, stderr := h.run("passkey", "add", "--vault", pkVault, "--level", "2", "--entry-passphrase-fd", "6", "--input", pkFile); code != 0 {
+		t.Fatalf("passkey add l2: %s", stderr)
+	}
+
+	// Check stored passkey has sealed private key and AAD binding.
+	pkv, err := openTypedVault(pkVault, kindPasskey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := pkv.list()
+	if len(stored) != 1 || len(stored[0].PrivateKey) != 0 || len(stored[0].LockedSecret) == 0 || stored[0].Level != levelTPMPAMPhrase {
+		pkv.close()
+		t.Fatalf("level-2 passkey not sealed: %+v", stored)
+	}
+	if _, err := unsealEntrySecret(kindPasskey, "0000", []byte("pk-entry-phrase-1"), stored[0].LockedSecret); err == nil {
+		pkv.close()
+		t.Fatal("passkey unsealEntrySecret accepted mismatched credential ID")
+	}
+	pkv.close()
+
+	// Wrong passphrase fails; right passphrase exports plaintext private key.
+	h.fds[6] = "wrong-pk-phrase\n"
+	idHex := hex.EncodeToString(cred.ID)
+	if code, _, _ := h.run("passkey", "get", "--vault", pkVault, "--entry-passphrase-fd", "6", idHex[:12]); code == 0 {
+		t.Fatal("level-2 passkey get accepted wrong entry passphrase")
+	}
+	h.fds[6] = "pk-entry-phrase-1\n"
+	pkOut := filepath.Join(dir, "pk-l2-out.json")
+	if code, _, stderr := h.run("passkey", "export", "--vault", pkVault, "--entry-passphrase-fd", "6", "--output", pkOut, idHex[:12]); code != 0 {
+		t.Fatalf("level-2 passkey export: %s", stderr)
+	}
+	exportedRaw, err := os.ReadFile(pkOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportedCred, err := unmarshalPasskeyExport(exportedRaw)
+	if err != nil {
+		t.Fatalf("unmarshal exported l2 passkey: %v", err)
+	}
+	if exportedCred.Level != levelTPMPAMPhrase || !bytes.Equal(exportedCred.PrivateKey, cred.PrivateKey) {
+		t.Fatalf("exported level-2 passkey mismatch: level=%d", exportedCred.Level)
 	}
 }
 
@@ -518,7 +696,7 @@ func TestOutputAndSymlinkHazardsRejected(t *testing.T) {
 	h.fds[3] = "hazard-pass-123\n"
 	h.fds[4] = "secret-val\n"
 
-	if code, _, stderr := h.run("password", "init", "--vault", vaultPath, "--passphrase-fd", "3"); code != 0 {
+	if code, _, stderr := h.run("password", "init", "--vault", vaultPath, "--unlock", "passphrase", "--passphrase-fd", "3"); code != 0 {
 		t.Fatalf("init: %s", stderr)
 	}
 	if code, _, stderr := h.run("password", "add", "--vault", vaultPath, "--passphrase-fd", "3", "--password-fd", "4", "item"); code != 0 {

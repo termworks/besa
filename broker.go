@@ -1,6 +1,6 @@
 package main
 
-// Unix socket broker server and client allowing secy serve to act as a privileged vault/TPM/biometric broker.
+// Unix socket broker server and client allowing secy serve to act as a privileged TPM/Polkit broker.
 
 import (
 	"bytes"
@@ -34,6 +34,8 @@ type brokerRequest struct {
 	Action     string `json:"action"`
 	Selector   string `json:"selector,omitempty"`
 	Unlock     string `json:"unlock,omitempty"`
+	Level      uint8  `json:"level,omitempty"`
+	LevelSet   bool   `json:"level_set,omitempty"`
 	Username   string `json:"username,omitempty"`
 	URL        string `json:"url,omitempty"`
 	JSONOut    bool   `json:"json,omitempty"`
@@ -42,6 +44,7 @@ type brokerRequest struct {
 	All        bool   `json:"all,omitempty"`
 	Passphrase []byte `json:"passphrase,omitempty"`
 	NewPass    []byte `json:"new_passphrase,omitempty"`
+	EntryPass  []byte `json:"entry_passphrase,omitempty"`
 	Password   []byte `json:"password,omitempty"`
 	InputBytes []byte `json:"input_bytes,omitempty"`
 	WantBackup bool   `json:"want_backup,omitempty"`
@@ -50,6 +53,7 @@ type brokerRequest struct {
 func (r *brokerRequest) zeroSecrets() {
 	zero(r.Passphrase)
 	zero(r.NewPass)
+	zero(r.EntryPass)
 	zero(r.Password)
 	zero(r.InputBytes)
 }
@@ -68,15 +72,20 @@ type brokerVaultInfo struct {
 	Mode   string `json:"mode,omitempty"`
 }
 
+type brokerEntryInfo struct {
+	Exists bool  `json:"exists"`
+	Level  uint8 `json:"level"`
+}
+
 type brokerServerConfig struct {
-	SocketPath    string
-	PasskeyVault  string
-	PasswordVault string
-	AllowedUIDs   map[uint32]bool
-	SocketMode    os.FileMode
-	Verifier      biometricVerifier
-	OpenAuth      func() (biometricVerifier, error)
-	Logf          func(string, ...any)
+	SocketPath      string
+	PasskeyVault    string
+	PasswordVault   string
+	AllowedUIDs     map[uint32]bool
+	SocketMode      os.FileMode
+	Verifier        biometricVerifier
+	OpenAuthForPeer func(pid, uid uint32) (biometricVerifier, error)
+	Logf            func(string, ...any)
 }
 
 type brokerServer struct {
@@ -87,7 +96,7 @@ type brokerServer struct {
 	closed   bool
 }
 
-func resolveAllowedUIDs(brokerUser string) (map[uint32]bool, string, error) {
+func resolveAllowedUIDs(brokerUser string) (map[uint32]bool, string, uint32, error) {
 	allowed := map[uint32]bool{
 		uint32(os.Geteuid()): true,
 		0:                    true,
@@ -96,20 +105,20 @@ func resolveAllowedUIDs(brokerUser string) (map[uint32]bool, string, error) {
 	if targetUser == "" {
 		u, err := user.Current()
 		if err != nil {
-			return nil, "", fmt.Errorf("resolving current user: %w", err)
+			return nil, "", 0, fmt.Errorf("resolving current user: %w", err)
 		}
 		targetUser = u.Username
 	}
 	u, err := user.Lookup(targetUser)
 	if err != nil {
-		return nil, "", fmt.Errorf("looking up broker user %q: %w", targetUser, err)
+		return nil, "", 0, fmt.Errorf("looking up broker user %q: %w", targetUser, err)
 	}
 	uid, err := strconv.ParseUint(u.Uid, 10, 32)
 	if err != nil {
-		return nil, "", fmt.Errorf("parsing uid for %q: %w", targetUser, err)
+		return nil, "", 0, fmt.Errorf("parsing uid for %q: %w", targetUser, err)
 	}
 	allowed[uint32(uid)] = true
-	return allowed, targetUser, nil
+	return allowed, targetUser, uint32(uid), nil
 }
 
 func startBrokerServer(cfg brokerServerConfig) (*brokerServer, error) {
@@ -193,14 +202,14 @@ func (s *brokerServer) serveLoop() {
 	}
 }
 
-func peerUID(conn net.Conn) (uint32, error) {
+func peerCreds(conn net.Conn) (uid uint32, pid uint32, err error) {
 	uc, ok := conn.(*net.UnixConn)
 	if !ok {
-		return 0, errors.New("connection is not a Unix domain socket")
+		return 0, 0, errors.New("connection is not a Unix domain socket")
 	}
 	raw, err := uc.SyscallConn()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	var (
 		ucred   *unix.Ucred
@@ -209,25 +218,25 @@ func peerUID(conn net.Conn) (uint32, error) {
 	if err := raw.Control(func(fd uintptr) {
 		ucred, sockErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
 	}); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if sockErr != nil {
-		return 0, sockErr
+		return 0, 0, sockErr
 	}
-	return ucred.Uid, nil
+	return ucred.Uid, uint32(ucred.Pid), nil
 }
 
 func (s *brokerServer) handleConn(conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(brokerIOTimeout))
 
-	uid, err := peerUID(conn)
+	uid, pid, err := peerCreds(conn)
 	if err != nil {
 		_ = writeBrokerFrame(conn, brokerResponse{Version: brokerProtocolVersion, Error: "could not identify peer credentials"})
 		return
 	}
 	if !s.cfg.AllowedUIDs[uid] {
-		s.cfg.Logf("broker rejected unauthorized peer uid=%d", uid)
+		s.cfg.Logf("broker rejected unauthorized peer uid=%d pid=%d", uid, pid)
 		_ = writeBrokerFrame(conn, brokerResponse{Version: brokerProtocolVersion, Error: fmt.Sprintf("peer uid %d is not authorized", uid)})
 		return
 	}
@@ -239,7 +248,7 @@ func (s *brokerServer) handleConn(conn net.Conn) {
 	}
 	defer req.zeroSecrets()
 
-	resp := s.dispatch(&req)
+	resp := s.dispatch(&req, pid, uid)
 	defer zero(resp.Stdout)
 	defer zero(resp.BackupBytes)
 	_ = writeBrokerFrame(conn, resp)
@@ -256,7 +265,7 @@ func (s *brokerServer) vaultPathFor(kind vaultKind) (string, error) {
 	}
 }
 
-func (s *brokerServer) dispatch(req *brokerRequest) brokerResponse {
+func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerResponse {
 	if req.Version != brokerProtocolVersion {
 		return brokerResponse{Version: brokerProtocolVersion, Error: fmt.Sprintf("unsupported broker protocol version %d", req.Version)}
 	}
@@ -286,14 +295,47 @@ func (s *brokerServer) dispatch(req *brokerRequest) brokerResponse {
 		return brokerResponse{Version: brokerProtocolVersion, OK: true, Stdout: raw}
 	}
 
+	if req.Action == "entry-info" {
+		v, oErr := openTypedVault(vaultPath, kind, req.Passphrase)
+		if oErr != nil {
+			return brokerResponse{Version: brokerProtocolVersion, Error: oErr.Error()}
+		}
+		defer v.close()
+		info := brokerEntryInfo{}
+		if kind == kindPassword {
+			if rec, gErr := v.getPassword(req.Selector); gErr == nil {
+				info.Exists = true
+				info.Level = rec.Level
+				zero(rec.Password)
+			}
+		} else {
+			matches := matchPasskeys(v.list(), req.Selector)
+			if len(matches) == 1 {
+				info.Exists = true
+				info.Level = matches[0].Level
+				zero(matches[0].PrivateKey)
+			}
+		}
+		raw, _ := json.Marshal(info)
+		return brokerResponse{Version: brokerProtocolVersion, OK: true, Stdout: raw}
+	}
+
+	openAuth := func() (biometricVerifier, error) {
+		if s.cfg.OpenAuthForPeer != nil {
+			return s.cfg.OpenAuthForPeer(pid, uid)
+		}
+		return newPolkitVerifierForProcess(pid, uid, s.cfg.Logf), nil
+	}
+
 	var stdoutBuf, stderrBuf bytes.Buffer
 	svc := &credentialService{
-		stdin:      bytes.NewReader(req.InputBytes),
-		stdout:     &stdoutBuf,
-		stderr:     &stderrBuf,
-		verifier:   s.cfg.Verifier,
-		openAuth:   s.cfg.OpenAuth,
-		skipHarden: true,
+		stdin:       bytes.NewReader(req.InputBytes),
+		stdout:      &stdoutBuf,
+		stderr:      &stderrBuf,
+		verifier:    s.cfg.Verifier,
+		openAuth:    openAuth,
+		skipHarden:  true,
+		useTTYAgent: false,
 		fdOpener: func(fd int) (io.ReadCloser, bool, error) {
 			switch fd {
 			case 10:
@@ -302,6 +344,8 @@ func (s *brokerServer) dispatch(req *brokerRequest) brokerResponse {
 				return io.NopCloser(bytes.NewReader(append(append([]byte{}, req.NewPass...), '\n'))), true, nil
 			case 12:
 				return io.NopCloser(bytes.NewReader(append(append([]byte{}, req.Password...), '\n'))), true, nil
+			case 13:
+				return io.NopCloser(bytes.NewReader(append(append([]byte{}, req.EntryPass...), '\n'))), true, nil
 			default:
 				return nil, false, fmt.Errorf("unsupported broker fd %d", fd)
 			}
@@ -309,19 +353,22 @@ func (s *brokerServer) dispatch(req *brokerRequest) brokerResponse {
 	}
 
 	opts := credentialCmdOpts{
-		vaultPath:  vaultPath,
-		unlock:     req.Unlock,
-		passFD:     -1,
-		newPassFD:  -1,
-		passwordFD: -1,
-		username:   req.Username,
-		url:        req.URL,
-		jsonOut:    req.JSONOut,
-		replace:    req.Replace,
-		yes:        req.Yes,
-		all:        req.All,
-		mlock:      false,
-		selector:   req.Selector,
+		vaultPath:   vaultPath,
+		unlock:      req.Unlock,
+		level:       req.Level,
+		levelSet:    req.LevelSet,
+		passFD:      -1,
+		newPassFD:   -1,
+		entryPassFD: -1,
+		passwordFD:  -1,
+		username:    req.Username,
+		url:         req.URL,
+		jsonOut:     req.JSONOut,
+		replace:     req.Replace,
+		yes:         req.Yes,
+		all:         req.All,
+		mlock:       false,
+		selector:    req.Selector,
 	}
 	if len(req.Passphrase) > 0 {
 		opts.passFD = 10
@@ -331,6 +378,9 @@ func (s *brokerServer) dispatch(req *brokerRequest) brokerResponse {
 	}
 	if len(req.Password) > 0 {
 		opts.passwordFD = 12
+	}
+	if len(req.EntryPass) > 0 {
+		opts.entryPassFD = 13
 	}
 	if len(req.InputBytes) > 0 && req.Action == "add" {
 		opts.inputPath = "-"
@@ -343,7 +393,7 @@ func (s *brokerServer) dispatch(req *brokerRequest) brokerResponse {
 	switch req.Action {
 	case "init":
 		if opts.unlock == "" {
-			opts.unlock = "passphrase"
+			opts.unlock = "tpm"
 		}
 		opErr = svc.initVault(kind, opts)
 	case "add":
@@ -473,7 +523,7 @@ func brokerSocketAvailable(path string) bool {
 	return err == nil && fi.Mode()&os.ModeSocket != 0
 }
 
-// runBrokerCredentialCommand runs a credential action against a remote secy serve broker socket.
+// runBrokerCredentialCommand runs a credential action against a secy serve broker socket.
 func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind vaultKind, action string, opts credentialCmdOpts) error {
 	svc.harden(opts.mlock)
 
@@ -493,6 +543,8 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		Action:     action,
 		Selector:   opts.selector,
 		Unlock:     opts.unlock,
+		Level:      opts.level,
+		LevelSet:   opts.levelSet,
 		Username:   opts.username,
 		URL:        opts.url,
 		JSONOut:    opts.jsonOut,
@@ -503,7 +555,6 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 	}
 	defer req.zeroSecrets()
 
-	// Read local input file or stdin before talking to the broker.
 	if opts.inputPath != "" {
 		maxBytes := int64(maxRecordFileBytes)
 		if action == "restore" {
@@ -516,12 +567,14 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		req.InputBytes = raw
 	}
 
-	// Determine whether current vault or backup passphrase is required.
 	var (
-		needPass    bool
-		confirmPass bool
-		needNewPass bool
-		needPw      bool
+		needPass         bool
+		confirmPass      bool
+		needNewPass      bool
+		needPw           bool
+		needEntryPass    bool
+		confirmEntryPass bool
+		mayNeedPAM       bool
 	)
 	switch action {
 	case "init":
@@ -537,6 +590,7 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 			return err
 		}
 		needPass = bundle.Mode.needsPassphrase()
+		mayNeedPAM = true
 	default:
 		infoResp, err := brokerCall(socketPath, brokerRequest{Kind: string(kind), Action: "vault-info"})
 		if err != nil {
@@ -563,9 +617,36 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 				return err
 			}
 			needNewPass = targetMode.needsPassphrase()
+			mayNeedPAM = true
 		}
-		if action == "add" && kind == kindPassword && opts.inputPath == "" {
-			needPw = true
+		if action == "backup" || action == "delete" {
+			mayNeedPAM = true
+		}
+		if action == "add" {
+			if opts.replace {
+				mayNeedPAM = true
+			}
+			effectiveLevel := opts.level
+			if !opts.levelSet && len(req.InputBytes) > 0 {
+				if kind == kindPassword {
+					if parsed, pErr := unmarshalPasswordExport(req.InputBytes); pErr == nil {
+						effectiveLevel = parsed.Level
+						zero(parsed.Password)
+					}
+				} else {
+					if parsed, pErr := unmarshalPasskeyExport(req.InputBytes); pErr == nil {
+						effectiveLevel = parsed.Level
+						zero(parsed.PrivateKey)
+					}
+				}
+			}
+			if effectiveLevel == levelTPMPAMPhrase {
+				needEntryPass = true
+				confirmEntryPass = true
+			}
+			if kind == kindPassword && opts.inputPath == "" {
+				needPw = true
+			}
 		}
 	}
 
@@ -582,6 +663,26 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 			return err
 		}
 		req.Passphrase = pass
+	}
+	if action == "get" {
+		eResp, err := brokerCall(socketPath, brokerRequest{
+			Kind:       string(kind),
+			Action:     "entry-info",
+			Selector:   opts.selector,
+			Passphrase: req.Passphrase,
+		})
+		if err == nil && eResp.OK {
+			var eInfo brokerEntryInfo
+			if json.Unmarshal(eResp.Stdout, &eInfo) == nil && eInfo.Exists {
+				if eInfo.Level >= levelTPMPAM {
+					mayNeedPAM = true
+				}
+				if eInfo.Level == levelTPMPAMPhrase {
+					needEntryPass = true
+					confirmEntryPass = false
+				}
+			}
+		}
 	}
 	if needNewPass {
 		newPass, err := svc.readPassphrase(opts.newPassFD, true, "new ")
@@ -604,6 +705,22 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 			return err
 		}
 		req.Password = pw
+	}
+	if needEntryPass {
+		label := opts.selector
+		if label == "" {
+			label = string(kind)
+		}
+		ep, err := svc.readEntryPassphrase(opts.entryPassFD, confirmEntryPass, label)
+		if err != nil {
+			return err
+		}
+		req.EntryPass = ep
+	}
+
+	if mayNeedPAM && svc.useTTYAgent {
+		stopAgent := startTTYPolkitAgent()
+		defer stopAgent()
 	}
 
 	resp, err := brokerCall(socketPath, req)

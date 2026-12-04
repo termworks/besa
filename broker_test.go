@@ -17,6 +17,7 @@ func TestBrokerEndToEndPasswordAndPasskeyLifecycle(t *testing.T) {
 	pkVault := filepath.Join(dir, "server", "vault.pkv")
 	pwVault := filepath.Join(dir, "server", "vault.pkv.passwords")
 
+	var seenPID, seenUID uint32
 	brokerAuth := &fakeBiometric{allow: true}
 	srv, err := startBrokerServer(brokerServerConfig{
 		SocketPath:    sockPath,
@@ -24,7 +25,10 @@ func TestBrokerEndToEndPasswordAndPasskeyLifecycle(t *testing.T) {
 		PasswordVault: pwVault,
 		AllowedUIDs:   map[uint32]bool{uint32(os.Geteuid()): true},
 		SocketMode:    0o600,
-		Verifier:      brokerAuth,
+		OpenAuthForPeer: func(pid, uid uint32) (biometricVerifier, error) {
+			seenPID, seenUID = pid, uid
+			return brokerAuth, nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("startBrokerServer: %v", err)
@@ -88,9 +92,17 @@ func TestBrokerEndToEndPasswordAndPasskeyLifecycle(t *testing.T) {
 		t.Fatalf("broker password delete: %s", stderr)
 	}
 
-	// Restore previous TPM backup with --replace.
+	// All prior level-0 operations must not have invoked PAM.
+	if brokerAuth.calls != 0 {
+		t.Fatalf("level-0 broker operations before restore --replace invoked PAM %d times, want 0", brokerAuth.calls)
+	}
+
+	// Restore previous TPM backup with --replace (replacing an existing vault invokes PAM once).
 	if code, _, stderr := h.run("password", "restore", "--replace", "--input", pwBackup); code != 0 {
 		t.Fatalf("broker password restore: %s", stderr)
+	}
+	if brokerAuth.calls != 1 {
+		t.Fatalf("restore --replace PAM calls = %d, want 1", brokerAuth.calls)
 	}
 	code, stdout, stderr = h.run("password", "get", "acct/main")
 	if code != 0 || stdout != "  broker secret!  " {
@@ -125,8 +137,39 @@ func TestBrokerEndToEndPasswordAndPasskeyLifecycle(t *testing.T) {
 	if code, _, stderr := h.run("passkey", "export", "--output", pkExportFile, hex.EncodeToString(cred.ID)[:10]); code != 0 {
 		t.Fatalf("broker passkey export: %s", stderr)
 	}
-	if brokerAuth.calls == 0 {
-		t.Fatal("expected broker verifier to be invoked on every request")
+	if brokerAuth.calls != 1 {
+		t.Fatalf("level-0 passkey operations changed PAM count to %d, want 1", brokerAuth.calls)
+	}
+
+	// 3. Level-1 and level-2 password operations through broker invoke peer PAM verifier.
+	h.fds[4] = "broker-l1-secret\n"
+	if code, _, stderr := h.run("password", "add", "--level", "1", "--password-fd", "4", "acct/l1"); code != 0 {
+		t.Fatalf("broker password add l1: %s", stderr)
+	}
+	code, stdout, stderr = h.run("password", "get", "acct/l1")
+	if code != 0 || stdout != "broker-l1-secret" {
+		t.Fatalf("broker password get l1 = (%d, %q, %q)", code, stdout, stderr)
+	}
+	if brokerAuth.calls != 2 || seenPID != uint32(os.Getpid()) || seenUID != uint32(os.Geteuid()) {
+		t.Fatalf("broker peer auth mismatch: calls=%d pid=%d uid=%d", brokerAuth.calls, seenPID, seenUID)
+	}
+
+	h.fds[4] = "broker-l2-secret\n"
+	h.fds[6] = "broker-entry-pass-42\n"
+	if code, _, stderr := h.run("password", "add", "--level", "2", "--password-fd", "4", "--entry-passphrase-fd", "6", "acct/l2"); code != 0 {
+		t.Fatalf("broker password add l2: %s", stderr)
+	}
+	h.fds[6] = "wrong-broker-entry-pass\n"
+	if code, out, _ := h.run("password", "get", "--entry-passphrase-fd", "6", "acct/l2"); code == 0 || out != "" {
+		t.Fatalf("broker l2 accepted wrong entry passphrase: (%d, %q)", code, out)
+	}
+	h.fds[6] = "broker-entry-pass-42\n"
+	code, stdout, stderr = h.run("password", "get", "--entry-passphrase-fd", "6", "acct/l2")
+	if code != 0 || stdout != "broker-l2-secret" {
+		t.Fatalf("broker password get l2 = (%d, %q, %q)", code, stdout, stderr)
+	}
+	if brokerAuth.calls < 3 {
+		t.Fatalf("expected broker PAM verifier calls >= 3, got %d", brokerAuth.calls)
 	}
 }
 
@@ -156,26 +199,39 @@ func TestBrokerRejectsUnauthorizedPeerUIDAndDeniedAuth(t *testing.T) {
 		t.Fatalf("unauthorized peer was not rejected cleanly: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 
-	// Authorized UID, but broker biometric verifier denies: must fail closed and create no vault.
+	// Authorized UID, but broker PAM verifier denies: level-0 init/add works, level-1 get/delete/backup fails closed.
 	srv2, err := startBrokerServer(brokerServerConfig{
 		SocketPath:    sockPath,
 		PasskeyVault:  pkVault,
 		PasswordVault: pwVault,
 		AllowedUIDs:   map[uint32]bool{uint32(os.Geteuid()): true},
 		SocketMode:    0o600,
-		Verifier:      &fakeBiometric{allow: false, err: errNoFingerprintHardware},
+		Verifier:      &fakeBiometric{allow: false, err: errPolkitUnavailable},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv2.close()
 
-	code, stdout, _ = h.run("password", "init", "--socket", sockPath, "--unlock", "tpm")
-	if code == 0 || stdout != "" {
-		t.Fatalf("denied broker auth allowed init: code=%d out=%q", code, stdout)
+	if code, _, stderr := h.run("password", "init", "--socket", sockPath, "--unlock", "tpm"); code != 0 {
+		t.Fatalf("level-0 init failed: %s", stderr)
 	}
-	if _, err := os.Stat(pwVault); !os.IsNotExist(err) {
-		t.Fatal("denied broker auth created password vault")
+	h.fds[4] = "l1-secret\n"
+	if code, _, stderr := h.run("password", "add", "--socket", sockPath, "--level", "1", "--password-fd", "4", "sec/l1"); code != 0 {
+		t.Fatalf("level-1 add failed: %s", stderr)
+	}
+	if code, stdout, _ := h.run("password", "get", "--socket", sockPath, "sec/l1"); code == 0 || stdout != "" {
+		t.Fatalf("denied broker auth allowed level-1 get: code=%d out=%q", code, stdout)
+	}
+	if code, stdout, _ := h.run("password", "delete", "--socket", sockPath, "--yes", "sec/l1"); code == 0 || stdout != "" {
+		t.Fatalf("denied broker auth allowed level-1 delete: code=%d out=%q", code, stdout)
+	}
+	bakPath := filepath.Join(dir, "denied.backup")
+	if code, stdout, _ := h.run("password", "backup", "--socket", sockPath, "--output", bakPath); code == 0 || stdout != "" {
+		t.Fatalf("denied broker auth allowed backup of level-1 vault: code=%d out=%q", code, stdout)
+	}
+	if _, err := os.Stat(bakPath); !os.IsNotExist(err) {
+		t.Fatal("denied broker auth created backup file")
 	}
 }
 
@@ -191,20 +247,59 @@ func TestBrokerFlagRoutingAndConflictChecks(t *testing.T) {
 		t.Fatal("--socket + --vault should fail")
 	}
 
-	// Headless FIDO2 with fingerprintConsent succeeds for single-account assertion without desktop menu.
-	v := testVaultWith(t, testCred(t, "cred-headless-01", "headless.test", "trim", time.Now().UTC()))
+	// Headless FIDO2 level-0 skips PAM, level-1 requires PAM, level-2 requires PAM + entry passphrase.
+	c0 := testCred(t, "cred-headless-l0", "l0.test", "trim", time.Now().UTC())
+	c0.Level = levelTPMOnly
+	c1 := testCred(t, "cred-headless-l1", "l1.test", "trim", time.Now().UTC())
+	c1.Level = levelTPMPAM
+	c2 := testCred(t, "cred-headless-l2", "l2.test", "trim", time.Now().UTC())
+	c2.Level = levelTPMPAMPhrase
+	lockedKey, err := sealEntrySecret(kindPasskey, passkeyEntryIdentity(c2.ID), []byte("pk-l2-pass"), c2.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2.PrivateKey = nil
+	c2.LockedSecret = lockedKey
+
+	v := testVaultWith(t, c0, c1, c2)
+	bio := &fakeBiometric{allow: true}
 	auth := &authenticator{
 		vault:              v,
 		approver:           headlessApprover{},
-		verifier:           &fakeBiometric{allow: true},
+		verifier:           bio,
 		strictUV:           true,
 		fingerprintConsent: true,
 		aaguid:             aaguid,
 		logf:               func(string, ...any) {},
 	}
-	resp := auth.handle(append([]byte{ctapGetAssertion}, encodeGetAssertion(t, "headless.test")...))
+
+	// Level 0: succeeds without calling PAM verifier.
+	resp := auth.handle(append([]byte{ctapGetAssertion}, encodeGetAssertion(t, "l0.test")...))
+	if len(resp) == 0 || resp[0] != statusOK || bio.calls != 0 {
+		t.Fatalf("level-0 headless getAssertion status=0x%02x calls=%d, want OK/0", resp[0], bio.calls)
+	}
+
+	// Level 1: calls PAM verifier; denied when verifier rejects.
+	resp = auth.handle(append([]byte{ctapGetAssertion}, encodeGetAssertion(t, "l1.test")...))
+	if len(resp) == 0 || resp[0] != statusOK || bio.calls != 1 {
+		t.Fatalf("level-1 headless getAssertion status=0x%02x calls=%d, want OK/1", resp[0], bio.calls)
+	}
+	bio.allow = false
+	resp = auth.handle(append([]byte{ctapGetAssertion}, encodeGetAssertion(t, "l1.test")...))
+	if len(resp) == 0 || resp[0] != statusOperationDenied {
+		t.Fatalf("level-1 denied PAM status=0x%02x, want denied", resp[0])
+	}
+
+	// Level 2: denied without entryPassPrompt; succeeds with valid passphrase.
+	bio.allow = true
+	resp = auth.handle(append([]byte{ctapGetAssertion}, encodeGetAssertion(t, "l2.test")...))
+	if len(resp) == 0 || resp[0] != statusOperationDenied {
+		t.Fatalf("level-2 without passphrase prompt status=0x%02x, want denied", resp[0])
+	}
+	auth.entryPassPrompt = func(string) ([]byte, error) { return []byte("pk-l2-pass"), nil }
+	resp = auth.handle(append([]byte{ctapGetAssertion}, encodeGetAssertion(t, "l2.test")...))
 	if len(resp) == 0 || resp[0] != statusOK {
-		t.Fatalf("headless fingerprint-consent getAssertion status = 0x%02x, want OK", resp[0])
+		t.Fatalf("level-2 with valid passphrase status=0x%02x, want OK", resp[0])
 	}
 }
 
@@ -222,13 +317,14 @@ func TestRealHardwareTPMLifecycleAndBroker(t *testing.T) {
 	pkVault := filepath.Join(dir, "vault.pkv")
 	pwVault := filepath.Join(dir, "vault.pkv.passwords")
 
+	brokerAuth := &fakeBiometric{allow: true}
 	srv, err := startBrokerServer(brokerServerConfig{
 		SocketPath:    sockPath,
 		PasskeyVault:  pkVault,
 		PasswordVault: pwVault,
 		AllowedUIDs:   map[uint32]bool{uint32(os.Geteuid()): true},
 		SocketMode:    0o600,
-		Verifier:      &fakeBiometric{allow: true},
+		Verifier:      brokerAuth,
 	})
 	if err != nil {
 		t.Fatalf("startBrokerServer: %v", err)
@@ -238,7 +334,7 @@ func TestRealHardwareTPMLifecycleAndBroker(t *testing.T) {
 	h := newTestHarness(true)
 	h.svc.defaultSocket = sockPath
 
-	// Real TPM password vault lifecycle through the broker socket.
+	// Real TPM password vault lifecycle through the broker socket (levels 0, 1, and 2).
 	if code, _, stderr := h.run("password", "init", "--unlock", "tpm"); code != 0 {
 		t.Fatalf("real TPM password init: %s", stderr)
 	}
@@ -247,8 +343,25 @@ func TestRealHardwareTPMLifecycleAndBroker(t *testing.T) {
 		t.Fatalf("real TPM password add: %s", stderr)
 	}
 	code, out, stderr := h.run("password", "get", "hw/test")
-	if code != 0 || out != "hardware-tpm-secret-value" {
-		t.Fatalf("real TPM password get = (%d, %q, %q)", code, out, stderr)
+	if code != 0 || out != "hardware-tpm-secret-value" || brokerAuth.calls != 0 {
+		t.Fatalf("real TPM level-0 password get = (%d, %q, %q) calls=%d", code, out, stderr, brokerAuth.calls)
+	}
+	h.fds[4] = "hw-level1-secret\n"
+	if code, _, stderr := h.run("password", "add", "--level", "1", "--password-fd", "4", "hw/l1"); code != 0 {
+		t.Fatalf("real TPM level-1 add: %s", stderr)
+	}
+	code, out, stderr = h.run("password", "get", "hw/l1")
+	if code != 0 || out != "hw-level1-secret" || brokerAuth.calls != 1 {
+		t.Fatalf("real TPM level-1 get = (%d, %q, %q) calls=%d", code, out, stderr, brokerAuth.calls)
+	}
+	h.fds[4] = "hw-level2-secret\n"
+	h.fds[6] = "hw-entry-pass-99\n"
+	if code, _, stderr := h.run("password", "add", "--level", "2", "--password-fd", "4", "--entry-passphrase-fd", "6", "hw/l2"); code != 0 {
+		t.Fatalf("real TPM level-2 add: %s", stderr)
+	}
+	code, out, stderr = h.run("password", "get", "--entry-passphrase-fd", "6", "hw/l2")
+	if code != 0 || out != "hw-level2-secret" || brokerAuth.calls != 2 {
+		t.Fatalf("real TPM level-2 get = (%d, %q, %q) calls=%d", code, out, stderr, brokerAuth.calls)
 	}
 
 	// Backup, rekey tpm -> tpm+passphrase -> tpm, and restore with real TPM.

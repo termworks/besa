@@ -18,19 +18,15 @@ import (
 type authenticator struct {
 	vault    *vault
 	approver approver
-	verifier biometricVerifier // nil when biometric UV is off
-	strictUV bool              // if set, a broken sensor denies instead of falling back
-	// fingerprintConsent drops the click-to-approve menu and treats the
-	// fingerprint touch as both consent and verification, the way Touch ID and
-	// Windows Hello do. The notification names the site before the scan, so
-	// the user still sees what they are approving.
+	verifier biometricVerifier // nil when biometric/PAM UV is off
+	strictUV bool              // if set, a broken verifier denies instead of falling back
+	// fingerprintConsent drops the click-to-approve menu and uses PAM/fingerprint touch alone.
 	fingerprintConsent bool
-	// uvGrace lets a second request for the SAME site reuse a scan that just
-	// succeeded. Clients routinely fire two getAssertion calls milliseconds
-	// apart, and asking for two touches to sign in once reads as a bug.
-	uvGrace time.Duration
-	aaguid  [16]byte
-	logf    func(string, ...any)
+	defaultLevel       uint8
+	entryPassPrompt    func(reason string) ([]byte, error)
+	uvGrace            time.Duration
+	aaguid             [16]byte
+	logf               func(string, ...any)
 
 	graceMu   sync.Mutex
 	graceRP   string
@@ -230,11 +226,13 @@ func (a *authenticator) makeCredential(body []byte) []byte {
 	if label != "" {
 		reason = fmt.Sprintf("Create a passkey for %s as %s", req.RP.ID, label)
 	}
-	if !a.requestConsent(req.RP.ID, title, "Create passkey", reason) {
-		return []byte{statusOperationDenied}
+	if a.defaultLevel >= levelTPMPAM || !a.consentIsFingerprint() {
+		if !a.requestConsent(req.RP.ID, title, "Create passkey", reason) {
+			return []byte{statusOperationDenied}
+		}
 	}
 
-	cred, priv, excluded, err := a.vault.addCredentialIfNotExcluded(req.RP, req.User, req.ExcludeList)
+	cred, priv, excluded, err := a.vault.addCredentialWithLevel(req.RP, req.User, req.ExcludeList, a.defaultLevel)
 	if excluded {
 		a.logf("makeCredential: %s already has a credential in the exclude list", req.RP.ID)
 		return []byte{statusCredentialExcluded}
@@ -309,10 +307,11 @@ func (a *authenticator) getAssertion(body []byte) []byte {
 			return []byte{statusOperationDenied}
 		}
 		chosen = picker.items[idx].cred
-		// Choosing an account is itself the consent, so only verification is
-		// left to do.
-		if !a.verifyUserFor(req.RPID, fmt.Sprintf("Sign in to %s as %s", req.RPID, picker.items[idx].label)) {
-			return []byte{statusOperationDenied}
+		// Choosing an account is itself the consent; verify via PAM/biometrics if entry level >= 1.
+		if chosen.Level >= levelTPMPAM {
+			if !a.verifyUserFor(req.RPID, fmt.Sprintf("Sign in to %s as %s", req.RPID, picker.items[idx].label)) {
+				return []byte{statusOperationDenied}
+			}
 		}
 	} else {
 		label := sanitizePickerField(displayName(userEntity{Name: chosen.UserName, DisplayName: chosen.UserDisplay}))
@@ -324,13 +323,37 @@ func (a *authenticator) getAssertion(body []byte) []byte {
 		if label != "" {
 			reason = fmt.Sprintf("Sign in to %s as %s", req.RPID, label)
 		}
-		if !a.requestConsent(req.RPID, title, "Sign in", reason) {
-			return []byte{statusOperationDenied}
+		if chosen.Level == levelTPMOnly && a.consentIsFingerprint() {
+			// Level 0 is TPM-only: skip interactive PAM/fingerprint prompt.
+		} else if chosen.Level == levelTPMOnly {
+			choice, err := a.approver.confirm(title, []string{"Sign in", "Cancel"})
+			if err != nil || choice != "Sign in" {
+				return []byte{statusOperationDenied}
+			}
+		} else {
+			if !a.requestConsent(req.RPID, title, "Sign in", reason) {
+				return []byte{statusOperationDenied}
+			}
 		}
 	}
 
+	var entryPass []byte
+	if chosen.Level == levelTPMPAMPhrase {
+		if a.entryPassPrompt == nil {
+			a.logf("getAssertion: level-2 passkey for %s requires passphrase prompt (unavailable in headless mode)", req.RPID)
+			return []byte{statusOperationDenied}
+		}
+		p, err := a.entryPassPrompt(fmt.Sprintf("Passphrase for %s", req.RPID))
+		if err != nil {
+			a.logf("getAssertion: level-2 passphrase failed for %s: %v", req.RPID, err)
+			return []byte{statusOperationDenied}
+		}
+		entryPass = p
+		defer zero(entryPass)
+	}
+
 	// Revalidate credential presence, persist sign count, and sign inside one lock transaction.
-	chosen, count, authData, sig, err := a.vault.signAssertionTx(req.RPID, chosen.ID, req.AllowList, req.ClientDataHash)
+	chosen, count, authData, sig, err := a.vault.signAssertionTxWithKey(req.RPID, chosen.ID, req.AllowList, req.ClientDataHash, entryPass)
 	if err != nil {
 		if strings.Contains(err.Error(), "no longer present") {
 			a.logf("getAssertion: credential disappeared before signing for %s", req.RPID)

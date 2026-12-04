@@ -41,6 +41,7 @@ type serveOptions struct {
 	uvStrict      bool
 	consent       string
 	uvGrace       time.Duration
+	defaultLevel  int
 	mlock         bool
 	autoApprove   bool
 	passFD        int
@@ -118,18 +119,19 @@ func finishCLI(stderr io.Writer, err error) int {
 func bindServeFlags(fs *flag.FlagSet, opts *serveOptions) {
 	fs.StringVar(&opts.vaultPath, "vault", defaultVaultPath(), "path to the encrypted passkey vault file")
 	fs.StringVar(&opts.passwordVault, "password-vault", "", "path to the encrypted password vault file (broker mode)")
-	fs.StringVar(&opts.unlock, "unlock", "passphrase", "unlock mode for a NEW vault: passphrase, tpm, or tpm+passphrase")
-	fs.StringVar(&opts.uv, "uv", "fingerprint", "user verification: fingerprint or prompt")
-	fs.BoolVar(&opts.uvStrict, "uv-strict", false, "deny when the fingerprint sensor is unusable instead of falling back to the prompt")
-	fs.StringVar(&opts.consent, "consent", "prompt", "how to take consent: prompt (click to approve, then touch) or fingerprint (touch only)")
-	fs.DurationVar(&opts.uvGrace, "uv-grace", 5*time.Second, "reuse a just-completed fingerprint scan for repeat requests from the SAME site (0 disables)")
+	fs.StringVar(&opts.unlock, "unlock", "tpm", "unlock mode for a NEW vault: tpm (default), passphrase, or tpm+passphrase")
+	fs.StringVar(&opts.uv, "uv", "polkit", "user verification: polkit (PAM: gaze/fprintd/unix), fingerprint, or prompt")
+	fs.BoolVar(&opts.uvStrict, "uv-strict", false, "deny when the verifier is unusable instead of falling back to the prompt")
+	fs.StringVar(&opts.consent, "consent", "pam", "how to take consent: pam (Polkit/PAM), fingerprint (touch only), or prompt")
+	fs.DurationVar(&opts.uvGrace, "uv-grace", 5*time.Second, "reuse a recent scan for repeat requests from the SAME site (0 disables)")
+	fs.IntVar(&opts.defaultLevel, "default-level", 0, "default security level for browser-registered passkeys (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)")
 	fs.BoolVar(&opts.mlock, "mlock", true, "lock memory so keys cannot be written to swap")
 	fs.BoolVar(&opts.autoApprove, "auto-approve", false, "approve every request without prompting (testing only)")
 	fs.IntVar(&opts.passFD, "passphrase-fd", -1, "read the vault passphrase from this file descriptor")
 	fs.BoolVar(&opts.verbose, "v", false, "log every CTAPHID frame")
 	fs.BoolVar(&opts.broker, "broker", false, "enable the Unix socket broker on /run/secy/secy.sock")
 	fs.StringVar(&opts.brokerSocket, "broker-socket", "", "Unix socket path for broker mode (implies -broker)")
-	fs.StringVar(&opts.brokerUser, "broker-user", "", "login username authorized for broker SO_PEERCRED and fprintd verification")
+	fs.StringVar(&opts.brokerUser, "broker-user", "", "login username authorized for broker SO_PEERCRED and PAM/Polkit")
 	fs.BoolVar(&opts.noUHID, "no-uhid", false, "run broker without opening /dev/uhid (requires -broker)")
 }
 
@@ -310,8 +312,11 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	if opts.noUHID && !brokerEnabled {
 		return errors.New("-no-uhid requires -broker or -broker-socket")
 	}
+	if opts.defaultLevel < 0 || opts.defaultLevel > 2 {
+		return fmt.Errorf("invalid -default-level %d (want 0, 1, or 2)", opts.defaultLevel)
+	}
 
-	allowedUIDs, targetUser, err := resolveAllowedUIDs(opts.brokerUser)
+	allowedUIDs, targetUser, targetUID, err := resolveAllowedUIDs(opts.brokerUser)
 	if err != nil {
 		return err
 	}
@@ -327,6 +332,12 @@ func runServe(opts serveOptions, svc *credentialService) error {
 
 	var verifier biometricVerifier
 	switch opts.uv {
+	case "polkit":
+		if opts.autoApprove && !brokerEnabled {
+			break
+		}
+		verifier = newPolkitVerifierForUser(targetUID, logf)
+		logf("user verification enabled via polkit/PAM (action %s, user=%s)", polkitActionID, targetUser)
 	case "fingerprint":
 		if opts.autoApprove && !brokerEnabled {
 			break
@@ -344,7 +355,7 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	case "prompt":
 		logf("user verification is the desktop prompt alone")
 	default:
-		return fmt.Errorf("unknown -uv value %q (want fingerprint or prompt)", opts.uv)
+		return fmt.Errorf("unknown -uv value %q (want polkit, fingerprint, or prompt)", opts.uv)
 	}
 
 	var broker *brokerServer
@@ -353,17 +364,23 @@ func runServe(opts serveOptions, svc *credentialService) error {
 		if sockPath == "" {
 			sockPath = defaultBrokerSocket
 		}
-		brokerAuth := func() (biometricVerifier, error) {
-			return newFingerprintVerifierForUser(targetUser, logf)
+		var brokerOpenPeer func(pid, uid uint32) (biometricVerifier, error)
+		if opts.uv == "fingerprint" {
+			brokerOpenPeer = func(pid, uid uint32) (biometricVerifier, error) {
+				return newFingerprintVerifierForUser(targetUser, logf)
+			}
+		} else {
+			brokerOpenPeer = func(pid, uid uint32) (biometricVerifier, error) {
+				return newPolkitVerifierForProcess(pid, uid, logf), nil
+			}
 		}
 		broker, err = startBrokerServer(brokerServerConfig{
-			SocketPath:    sockPath,
-			PasskeyVault:  opts.vaultPath,
-			PasswordVault: passwordVault,
-			AllowedUIDs:   allowedUIDs,
-			Verifier:      verifier,
-			OpenAuth:      brokerAuth,
-			Logf:          logf,
+			SocketPath:      sockPath,
+			PasskeyVault:    opts.vaultPath,
+			PasswordVault:   passwordVault,
+			AllowedUIDs:     allowedUIDs,
+			OpenAuthForPeer: brokerOpenPeer,
+			Logf:            logf,
 		})
 		if err != nil {
 			return err
@@ -372,7 +389,7 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	}
 
 	if opts.noUHID {
-		logf("broker active without /dev/uhid (user=%s, passkey=%s, password=%s)", targetUser, opts.vaultPath, passwordVault)
+		logf("broker active without /dev/uhid (user=%s, uv=%s, passkey=%s, password=%s)", targetUser, opts.uv, opts.vaultPath, passwordVault)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
@@ -394,15 +411,15 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	fingerprintConsent := false
 	switch opts.consent {
 	case "prompt":
-	case "fingerprint":
+	case "pam", "fingerprint":
 		if verifier == nil {
-			logf("-consent fingerprint needs a working sensor; falling back to the approval prompt")
+			logf("-consent %s needs a working verifier; falling back to the approval prompt", opts.consent)
 		} else {
 			fingerprintConsent = true
-			logf("consent is the fingerprint touch alone; no approval click")
+			logf("consent is handled by %s; no separate desktop approval click", opts.uv)
 		}
 	default:
-		return fmt.Errorf("unknown -consent value %q (want prompt or fingerprint)", opts.consent)
+		return fmt.Errorf("unknown -consent value %q (want pam, fingerprint, or prompt)", opts.consent)
 	}
 
 	var ap approver
@@ -413,17 +430,17 @@ func runServe(opts serveOptions, svc *credentialService) error {
 		ap, err = newMenuApprover()
 		if err != nil {
 			if fingerprintConsent {
-				logf("no desktop approval menu (%v); running headless with fingerprint-only consent", err)
+				logf("no desktop approval menu (%v); running headless with %s consent", err, opts.uv)
 				ap = headlessApprover{}
 			} else {
 				return fmt.Errorf("no approval UI available: %w\n"+
-					"       (omarchy-menu-select is required, or run with -consent fingerprint / -auto-approve)", err)
+					"       (omarchy-menu-select is required, or run with -consent pam / -auto-approve)", err)
 			}
 		}
 	}
 
 	if opts.uvGrace > 0 && verifier != nil {
-		logf("repeat requests from the same site within %s reuse the previous scan", opts.uvGrace)
+		logf("repeat requests from the same site within %s reuse the previous verification", opts.uvGrace)
 	}
 
 	auth := &authenticator{
@@ -433,6 +450,7 @@ func runServe(opts serveOptions, svc *credentialService) error {
 		verifier:           verifier,
 		strictUV:           opts.uvStrict,
 		fingerprintConsent: fingerprintConsent,
+		defaultLevel:       uint8(opts.defaultLevel),
 		aaguid:             aaguid,
 		logf:               logf,
 	}

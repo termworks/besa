@@ -102,25 +102,28 @@ func findCredentialAction(name string) (*credentialActionSpec, string, bool) {
 }
 
 type credentialCmdOpts struct {
-	vaultPath  string
-	vaultSet   bool
-	socketPath string
-	local      bool
-	unlock     string
-	passFD     int
-	newPassFD  int
-	passwordFD int
-	inputPath  string
-	outputPath string
-	backupPath string
-	username   string
-	url        string
-	jsonOut    bool
-	replace    bool
-	yes        bool
-	all        bool
-	mlock      bool
-	selector   string
+	vaultPath   string
+	vaultSet    bool
+	socketPath  string
+	local       bool
+	unlock      string
+	level       uint8
+	levelSet    bool
+	passFD      int
+	newPassFD   int
+	entryPassFD int
+	passwordFD  int
+	inputPath   string
+	outputPath  string
+	backupPath  string
+	username    string
+	url         string
+	jsonOut     bool
+	replace     bool
+	yes         bool
+	all         bool
+	mlock       bool
+	selector    string
 }
 
 func resolveBrokerSocketForCmd(svc *credentialService, opts credentialCmdOpts) string {
@@ -204,12 +207,14 @@ func isHelpArg(s string) bool {
 // parseCredentialFlags parses common and action-specific options strictly before positional arguments.
 func parseCredentialFlags(kind vaultKind, action, aliasUsed string, args []string) (credentialCmdOpts, error) {
 	opts := credentialCmdOpts{
-		vaultPath:  defaultVaultPathFor(kind),
-		unlock:     "passphrase",
-		passFD:     -1,
-		newPassFD:  -1,
-		passwordFD: -1,
-		mlock:      true,
+		vaultPath:   defaultVaultPathFor(kind),
+		unlock:      "tpm",
+		level:       levelTPMOnly,
+		passFD:      -1,
+		newPassFD:   -1,
+		entryPassFD: -1,
+		passwordFD:  -1,
+		mlock:       true,
 	}
 	if aliasUsed == "export" {
 		opts.jsonOut = true
@@ -218,6 +223,7 @@ func parseCredentialFlags(kind vaultKind, action, aliasUsed string, args []strin
 	var (
 		unlockSet     bool
 		newPassSet    bool
+		entryPassSet  bool
 		passwordFDSet bool
 		usernameSet   bool
 		urlSet        bool
@@ -309,6 +315,17 @@ func parseCredentialFlags(kind vaultKind, action, aliasUsed string, args []strin
 			}
 			opts.unlock = v
 			unlockSet = true
+		case "level":
+			v, err := nextVal("--level", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			lvl, err := parseSecurityLevel(v)
+			if err != nil {
+				return opts, err
+			}
+			opts.level = lvl
+			opts.levelSet = true
 		case "passphrase-fd":
 			v, err := nextVal("--passphrase-fd", &i, inline, hasInline)
 			if err != nil {
@@ -330,6 +347,17 @@ func parseCredentialFlags(kind vaultKind, action, aliasUsed string, args []strin
 			}
 			opts.newPassFD = fd
 			newPassSet = true
+		case "entry-passphrase-fd":
+			v, err := nextVal("--entry-passphrase-fd", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			fd, err := parseFD("--entry-passphrase-fd", v)
+			if err != nil {
+				return opts, err
+			}
+			opts.entryPassFD = fd
+			entryPassSet = true
 		case "password-fd":
 			v, err := nextVal("--password-fd", &i, inline, hasInline)
 			if err != nil {
@@ -425,8 +453,14 @@ func parseCredentialFlags(kind vaultKind, action, aliasUsed string, args []strin
 	if unlockSet && action != "init" {
 		return opts, errors.New("--unlock is only valid with `init` (use `rekey` on existing vaults)")
 	}
+	if opts.levelSet && action != "add" {
+		return opts, errors.New("--level is only valid with `add` / `import`")
+	}
 	if newPassSet && action != "rekey" {
 		return opts, errors.New("--new-passphrase-fd is only valid with `rekey`")
+	}
+	if entryPassSet && action != "add" && action != "get" {
+		return opts, errors.New("--entry-passphrase-fd is only valid with `add`/`import` and `get`/`export`")
 	}
 	if (usernameSet || urlSet || passwordFDSet) && (kind != kindPassword || action != "add") {
 		return opts, errors.New("--username, --url, and --password-fd are only valid with `secy password add`")
@@ -457,8 +491,14 @@ func parseCredentialFlags(kind vaultKind, action, aliasUsed string, args []strin
 	if opts.passFD >= 0 && opts.passwordFD >= 0 && opts.passFD == opts.passwordFD {
 		return opts, errors.New("--passphrase-fd and --password-fd must not use the same file descriptor")
 	}
-	if opts.inputPath == "-" && (opts.passFD == 0 || opts.passwordFD == 0) {
-		return opts, errors.New("--input - cannot share stdin (fd 0) with --passphrase-fd or --password-fd")
+	if opts.entryPassFD >= 0 && opts.passFD >= 0 && opts.entryPassFD == opts.passFD {
+		return opts, errors.New("--entry-passphrase-fd and --passphrase-fd must not use the same file descriptor")
+	}
+	if opts.entryPassFD >= 0 && opts.passwordFD >= 0 && opts.entryPassFD == opts.passwordFD {
+		return opts, errors.New("--entry-passphrase-fd and --password-fd must not use the same file descriptor")
+	}
+	if opts.inputPath == "-" && (opts.passFD == 0 || opts.passwordFD == 0 || opts.entryPassFD == 0) {
+		return opts, errors.New("--input - cannot share stdin (fd 0) with a secret file descriptor")
 	}
 
 	// Validate required flags and positional arguments per action.
@@ -552,10 +592,12 @@ func printRootHelp(w io.Writer) {
 	fmt.Fprintf(w, "  passkey:   %s\n", defaultVaultPathFor(kindPasskey))
 	fmt.Fprintf(w, "  password:  %s\n", defaultVaultPathFor(kindPassword))
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "AUTHENTICATION & OUTPUT")
-	fmt.Fprintln(w, "  All `password` and `passkey` management actions require fresh fingerprint verification")
-	fmt.Fprintln(w, "  and fail closed when hardware is unavailable. Options must precede positional arguments.")
-	fmt.Fprintln(w, "  Stdout carries payload only; prompts, diagnostics, and help go to stderr.")
+	fmt.Fprintln(w, "AUTHENTICATION LEVELS (per-entry, set via --level on add/import)")
+	fmt.Fprintln(w, "  --level=0  TPM only (default; no interactive prompt, ideal for API keys)")
+	fmt.Fprintln(w, "  --level=1  TPM + PAM/Polkit (gaze, fingerprint, or login password)")
+	fmt.Fprintln(w, "  --level=2  TPM + PAM/Polkit + per-entry passphrase")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Options must precede positional arguments. Stdout carries payload only.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Run `secy password --help`, `secy passkey --help`, or `secy serve --help` for details.")
 }
@@ -575,9 +617,11 @@ func printGroupHelp(w io.Writer, kind vaultKind) {
 	fmt.Fprintln(w, "  --vault PATH              select a local vault file (bypasses broker)")
 	fmt.Fprintln(w, "  --socket PATH             talk to secy serve broker socket (default auto-detect /run/secy/secy.sock)")
 	fmt.Fprintln(w, "  --local                   force direct local vault access instead of broker")
-	fmt.Fprintln(w, "  --unlock MODE             creation mode for `init`: passphrase, tpm, tpm+passphrase")
+	fmt.Fprintln(w, "  --unlock MODE             creation mode for `init`: tpm (default), passphrase, tpm+passphrase")
+	fmt.Fprintln(w, "  --level 0|1|2             entry security level on `add`/`import` (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)")
 	fmt.Fprintln(w, "  --passphrase-fd N         read current vault or backup passphrase from fd N")
 	fmt.Fprintln(w, "  --new-passphrase-fd N     read new passphrase for `rekey` from fd N")
+	fmt.Fprintln(w, "  --entry-passphrase-fd N   read level-2 per-entry passphrase from fd N")
 	fmt.Fprintln(w, "  --input FILE              input JSON record (`-` for stdin) or backup file")
 	fmt.Fprintln(w, "  --output FILE             destination file (created mode 0600, no overwrite)")
 	fmt.Fprintln(w, "  --backup PATH             explicit destination for automatic pre-rekey/replace backup")

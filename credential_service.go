@@ -1,6 +1,6 @@
 package main
 
-// Unified lifecycle service for both password and passkey credential vaults.
+// Unified lifecycle service for password and passkey vaults with Polkit/PAM and per-entry levels 0/1/2.
 
 import (
 	"bytes"
@@ -92,22 +92,24 @@ type credentialService struct {
 	fdOpener      func(fd int) (io.ReadCloser, bool, error)
 	defaultSocket string
 	skipHarden    bool
+	useTTYAgent   bool
 }
 
 func newDefaultCredentialService() *credentialService {
 	svc := &credentialService{
-		stdin:  os.Stdin,
-		stdout: os.Stdout,
-		stderr: os.Stderr,
+		stdin:       os.Stdin,
+		stdout:      os.Stdout,
+		stderr:      os.Stderr,
+		useTTYAgent: true,
 		prompter: ttyPrompter{
 			in:  os.Stdin,
 			out: os.Stderr,
 		},
 	}
 	svc.openAuth = func() (biometricVerifier, error) {
-		return newFingerprintVerifier(func(format string, args ...any) {
+		return newPolkitVerifierForProcess(uint32(os.Getpid()), uint32(os.Geteuid()), func(format string, args ...any) {
 			fmt.Fprintf(svc.stderr, "%s  %s\n", time.Now().Format("15:04:05.000"), fmt.Sprintf(format, args...))
-		})
+		}), nil
 	}
 	return svc
 }
@@ -125,17 +127,21 @@ func (s *credentialService) harden(mlock bool) {
 	})
 }
 
-// requireAuth enforces strict, fail-closed biometric verification with no fallback or grace window.
+// requireAuth enforces fresh fail-closed PAM/Polkit verification with no fallback or grace window.
 func (s *credentialService) requireAuth(reason string) error {
+	if s.useTTYAgent {
+		stopAgent := startTTYPolkitAgent()
+		defer stopAgent()
+	}
 	v := s.verifier
 	if v == nil {
 		if s.openAuth == nil {
-			return fmt.Errorf("authentication denied: %w", errNoFingerprintHardware)
+			return fmt.Errorf("authentication denied: %w", errPolkitUnavailable)
 		}
 		var err error
 		v, err = s.openAuth()
 		if err != nil {
-			return fmt.Errorf("authentication required and fingerprint verification is unavailable: %w", err)
+			return fmt.Errorf("authentication required and verifier is unavailable: %w", err)
 		}
 	}
 	ok, err := v.verify(reason)
@@ -143,7 +149,7 @@ func (s *credentialService) requireAuth(reason string) error {
 		return fmt.Errorf("authentication failed: %w", err)
 	}
 	if !ok {
-		return errors.New("authentication denied: fingerprint did not match")
+		return errors.New("authentication denied")
 	}
 	return nil
 }
@@ -184,7 +190,6 @@ func (s *credentialService) readSecretFD(fd int, maxBytes int, label string) ([]
 	return line, nil
 }
 
-// readBoundedLine reads one line up to maxBytes without over-reading past '\n' or silently truncating.
 func readBoundedLine(r io.Reader, maxBytes int) ([]byte, error) {
 	var out []byte
 	buf := make([]byte, 1)
@@ -219,13 +224,19 @@ func (s *credentialService) readPassphrase(passFD int, confirm bool, adjective s
 	}
 	if confirm {
 		prompt := fmt.Sprintf("Choose a %spassphrase: ", adjective)
-		pass, err := s.prompter.readSecret(prompt, true, 8)
-		if err != nil {
-			return nil, err
-		}
-		return pass, nil
+		return s.prompter.readSecret(prompt, true, 8)
 	}
 	return s.prompter.readSecret("Vault passphrase: ", false, 1)
+}
+
+func (s *credentialService) readEntryPassphrase(entryPassFD int, confirm bool, label string) ([]byte, error) {
+	if entryPassFD >= 0 {
+		return s.readSecretFD(entryPassFD, maxPassphraseBytes, "entry passphrase")
+	}
+	if confirm {
+		return s.prompter.readSecret(fmt.Sprintf("Choose level-2 passphrase for %s: ", sanitizeTerminalText(label)), true, 8)
+	}
+	return s.prompter.readSecret(fmt.Sprintf("Level-2 passphrase for %s: ", sanitizeTerminalText(label)), false, 1)
 }
 
 func (s *credentialService) readInputBytes(inputPath string, maxBytes int64) ([]byte, error) {
@@ -290,9 +301,6 @@ func (s *credentialService) initVault(kind vaultKind, opts credentialCmdOpts) er
 		return err
 	}
 
-	if err := s.requireAuth(fmt.Sprintf("Initialize %s vault", kind)); err != nil {
-		return err
-	}
 	if mode.needsTPM() {
 		if err := tpmAvailable(); err != nil {
 			return err
@@ -318,7 +326,6 @@ func (s *credentialService) initVault(kind vaultKind, opts credentialCmdOpts) er
 
 func (s *credentialService) addRecord(kind vaultKind, opts credentialCmdOpts) error {
 	s.harden(opts.mlock)
-
 	switch kind {
 	case kindPassword:
 		return s.addPasswordRecord(opts)
@@ -358,9 +365,8 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 			URL:      opts.url,
 		}
 	}
-
-	if err := s.requireAuth(fmt.Sprintf("Add password %q", sanitizeTerminalText(rec.Name))); err != nil {
-		return err
+	if opts.levelSet {
+		rec.Level = opts.level
 	}
 
 	v, err := s.openExistingVault(kindPassword, opts.vaultPath, opts.passFD)
@@ -368,6 +374,18 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 		return err
 	}
 	defer v.close()
+
+	// Replacing a level >= 1 entry requires fresh PAM verification first.
+	if existing, findErr := v.getPassword(rec.Name); findErr == nil {
+		if !opts.replace {
+			return fmt.Errorf("password %q already exists (use --replace to overwrite)", rec.Name)
+		}
+		if existing.Level >= levelTPMPAM {
+			if err := s.requireAuth(fmt.Sprintf("Replace level-%d password %q", existing.Level, sanitizeTerminalText(rec.Name))); err != nil {
+				return err
+			}
+		}
+	}
 
 	if opts.inputPath == "" {
 		var pw []byte
@@ -383,10 +401,24 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 		rec.Password = pw
 	}
 
+	if rec.Level == levelTPMPAMPhrase {
+		entryPass, err := s.readEntryPassphrase(opts.entryPassFD, true, rec.Name)
+		if err != nil {
+			return err
+		}
+		defer zero(entryPass)
+		locked, err := sealEntrySecret(kindPassword, rec.Name, entryPass, rec.Password)
+		if err != nil {
+			return err
+		}
+		rec.Password = nil
+		rec.LockedSecret = locked
+	}
+
 	if err := v.addPassword(rec, opts.replace); err != nil {
 		return err
 	}
-	s.diagf("stored password %q", sanitizeTerminalText(rec.Name))
+	s.diagf("stored password %q (level %d)", sanitizeTerminalText(rec.Name), rec.Level)
 	return nil
 }
 
@@ -402,9 +434,8 @@ func (s *credentialService) addPasskeyRecord(opts credentialCmdOpts) error {
 		return err
 	}
 	defer zero(cred.PrivateKey)
-
-	if err := s.requireAuth(fmt.Sprintf("Import passkey for %s", sanitizeTerminalText(cred.RPID))); err != nil {
-		return err
+	if opts.levelSet {
+		cred.Level = opts.level
 	}
 
 	v, err := s.openExistingVault(kindPasskey, opts.vaultPath, opts.passFD)
@@ -413,18 +444,43 @@ func (s *credentialService) addPasskeyRecord(opts credentialCmdOpts) error {
 	}
 	defer v.close()
 
+	// Check existing conflicts so replacing a protected passkey requires PAM.
+	if opts.replace {
+		for _, c := range v.list() {
+			if bytes.Equal(c.ID, cred.ID) || (c.RPID == cred.RPID && bytes.Equal(c.UserID, cred.UserID)) {
+				if c.Level >= levelTPMPAM {
+					if err := s.requireAuth(fmt.Sprintf("Replace level-%d passkey for %s", c.Level, sanitizeTerminalText(c.RPID))); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
+	}
+
+	if cred.Level == levelTPMPAMPhrase {
+		entryPass, err := s.readEntryPassphrase(opts.entryPassFD, true, cred.RPID)
+		if err != nil {
+			return err
+		}
+		defer zero(entryPass)
+		locked, err := sealEntrySecret(kindPasskey, passkeyEntryIdentity(cred.ID), entryPass, cred.PrivateKey)
+		if err != nil {
+			return err
+		}
+		cred.PrivateKey = nil
+		cred.LockedSecret = locked
+	}
+
 	if err := v.importPasskey(cred, opts.replace); err != nil {
 		return err
 	}
-	s.diagf("imported passkey for %s (%s)", sanitizeTerminalText(cred.RPID), credIDPrefix(cred.ID))
+	s.diagf("imported passkey for %s (%s, level %d)", sanitizeTerminalText(cred.RPID), credIDPrefix(cred.ID), cred.Level)
 	return nil
 }
 
 func (s *credentialService) listRecords(kind vaultKind, opts credentialCmdOpts) error {
 	s.harden(opts.mlock)
-	if err := s.requireAuth(fmt.Sprintf("List %s entries", kind)); err != nil {
-		return err
-	}
 
 	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
 	if err != nil {
@@ -450,12 +506,13 @@ func (s *credentialService) listRecords(kind vaultKind, opts credentialCmdOpts) 
 			fmt.Fprintln(s.stderr, "The password vault is empty.")
 			return nil
 		}
-		fmt.Fprintf(s.stdout, "%-28s  %-24s  %-30s  %s\n", "NAME", "USERNAME", "URL", "UPDATED")
+		fmt.Fprintf(s.stdout, "%-28s  %-22s  %-5s  %-28s  %s\n", "NAME", "USERNAME", "LEVEL", "URL", "UPDATED")
 		for _, e := range entries {
-			fmt.Fprintf(s.stdout, "%-28s  %-24s  %-30s  %s\n",
+			fmt.Fprintf(s.stdout, "%-28s  %-22s  %-5d  %-28s  %s\n",
 				truncate(sanitizeTerminalText(e.Name), 28),
-				truncate(sanitizeTerminalText(e.Username), 24),
-				truncate(sanitizeTerminalText(e.URL), 30),
+				truncate(sanitizeTerminalText(e.Username), 22),
+				e.Level,
+				truncate(sanitizeTerminalText(e.URL), 28),
 				e.UpdatedAt.Local().Format("2006-01-02 15:04"))
 			zero(e.Password)
 		}
@@ -475,16 +532,17 @@ func (s *credentialService) listRecords(kind vaultKind, opts credentialCmdOpts) 
 			fmt.Fprintln(s.stderr, "The passkey vault is empty.")
 			return nil
 		}
-		fmt.Fprintf(s.stdout, "%-28s  %-34s  %-16s  %5s  %s\n", "SITE", "ACCOUNT", "CREDENTIAL", "USES", "CREATED")
+		fmt.Fprintf(s.stdout, "%-28s  %-30s  %-16s  %-5s  %5s  %s\n", "SITE", "ACCOUNT", "CREDENTIAL", "LEVEL", "USES", "CREATED")
 		for _, c := range creds {
 			account := c.UserName
 			if account == "" {
 				account = c.UserDisplay
 			}
-			fmt.Fprintf(s.stdout, "%-28s  %-34s  %-16s  %5d  %s\n",
+			fmt.Fprintf(s.stdout, "%-28s  %-30s  %-16s  %-5d  %5d  %s\n",
 				truncate(sanitizeTerminalText(c.RPID), 28),
-				truncate(sanitizeTerminalText(account), 34),
+				truncate(sanitizeTerminalText(account), 30),
 				credIDPrefix(c.ID),
+				c.Level,
 				c.SignCount,
 				c.CreatedAt.Local().Format("2006-01-02 15:04"))
 			zero(c.PrivateKey)
@@ -504,10 +562,6 @@ func (s *credentialService) getRecord(kind vaultKind, opts credentialCmdOpts) er
 		}
 	}
 
-	if err := s.requireAuth(fmt.Sprintf("Retrieve %s %q", kind, sanitizeTerminalText(opts.selector))); err != nil {
-		return err
-	}
-
 	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
 	if err != nil {
 		return err
@@ -522,6 +576,26 @@ func (s *credentialService) getRecord(kind vaultKind, opts credentialCmdOpts) er
 			return err
 		}
 		defer zero(rec.Password)
+
+		if rec.Level >= levelTPMPAM {
+			if err := s.requireAuth(fmt.Sprintf("Retrieve password %q", sanitizeTerminalText(rec.Name))); err != nil {
+				return err
+			}
+		}
+		if rec.Level == levelTPMPAMPhrase {
+			entryPass, err := s.readEntryPassphrase(opts.entryPassFD, false, rec.Name)
+			if err != nil {
+				return err
+			}
+			defer zero(entryPass)
+			unwrapped, err := unsealEntrySecret(kindPassword, rec.Name, entryPass, rec.LockedSecret)
+			if err != nil {
+				return err
+			}
+			rec.Password = unwrapped
+			defer zero(unwrapped)
+		}
+
 		if opts.jsonOut {
 			payload, err = marshalPasswordExport(rec)
 			if err != nil {
@@ -545,8 +619,28 @@ func (s *credentialService) getRecord(kind vaultKind, opts credentialCmdOpts) er
 			}
 			return fmt.Errorf("ambiguous selector %q; specify a full credential ID or unique prefix", opts.selector)
 		}
-		defer zero(matches[0].PrivateKey)
-		payload, err = marshalPasskeyExport(matches[0])
+		cred := matches[0]
+		defer zero(cred.PrivateKey)
+
+		if cred.Level >= levelTPMPAM {
+			if err := s.requireAuth(fmt.Sprintf("Export passkey for %s", sanitizeTerminalText(cred.RPID))); err != nil {
+				return err
+			}
+		}
+		if cred.Level == levelTPMPAMPhrase {
+			entryPass, err := s.readEntryPassphrase(opts.entryPassFD, false, cred.RPID)
+			if err != nil {
+				return err
+			}
+			defer zero(entryPass)
+			unwrapped, err := unsealEntrySecret(kindPasskey, passkeyEntryIdentity(cred.ID), entryPass, cred.LockedSecret)
+			if err != nil {
+				return err
+			}
+			cred.PrivateKey = unwrapped
+			defer zero(unwrapped)
+		}
+		payload, err = marshalPasskeyExport(cred)
 		if err != nil {
 			return err
 		}
@@ -569,9 +663,6 @@ func (s *credentialService) getRecord(kind vaultKind, opts credentialCmdOpts) er
 
 func (s *credentialService) deleteRecords(kind vaultKind, opts credentialCmdOpts) error {
 	s.harden(opts.mlock)
-	if err := s.requireAuth(fmt.Sprintf("Delete %s %q", kind, sanitizeTerminalText(opts.selector))); err != nil {
-		return err
-	}
 
 	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
 	if err != nil {
@@ -586,17 +677,26 @@ func (s *credentialService) deleteRecords(kind vaultKind, opts credentialCmdOpts
 			return err
 		}
 		var doomed []passwordRecord
+		var maxLvl uint8
 		for _, e := range entries {
 			if e.Name == opts.selector {
 				doomed = append(doomed, e)
+				if e.Level > maxLvl {
+					maxLvl = e.Level
+				}
 			}
 		}
 		if len(doomed) == 0 {
 			return fmt.Errorf("no password matches %q", opts.selector)
 		}
+		if maxLvl >= levelTPMPAM {
+			if err := s.requireAuth(fmt.Sprintf("Delete password %q", sanitizeTerminalText(opts.selector))); err != nil {
+				return err
+			}
+		}
 		fmt.Fprintf(s.stderr, "About to delete %d password(s):\n", len(doomed))
 		for _, e := range doomed {
-			fmt.Fprintf(s.stderr, "  %s  %s\n", sanitizeTerminalText(e.Name), sanitizeTerminalText(e.Username))
+			fmt.Fprintf(s.stderr, "  %s  %s  (level %d)\n", sanitizeTerminalText(e.Name), sanitizeTerminalText(e.Username), e.Level)
 		}
 		if !opts.yes {
 			if err := s.confirmDelete(opts.selector, false); err != nil {
@@ -628,10 +728,21 @@ func (s *credentialService) deleteRecords(kind vaultKind, opts credentialCmdOpts
 			}
 			return fmt.Errorf("selector %q matched %d passkeys; narrow the selector or pass --all", opts.selector, len(doomed))
 		}
+		var maxLvl uint8
+		for _, c := range doomed {
+			if c.Level > maxLvl {
+				maxLvl = c.Level
+			}
+		}
+		if maxLvl >= levelTPMPAM {
+			if err := s.requireAuth(fmt.Sprintf("Delete passkey %q", sanitizeTerminalText(opts.selector))); err != nil {
+				return err
+			}
+		}
 		fmt.Fprintf(s.stderr, "About to delete %d passkey(s):\n", len(doomed))
 		for _, c := range doomed {
-			fmt.Fprintf(s.stderr, "  %s  %s  %s  (used %d time(s))\n",
-				sanitizeTerminalText(c.RPID), sanitizeTerminalText(c.UserName), credIDPrefix(c.ID), c.SignCount)
+			fmt.Fprintf(s.stderr, "  %s  %s  %s  (level %d, used %d time(s))\n",
+				sanitizeTerminalText(c.RPID), sanitizeTerminalText(c.UserName), credIDPrefix(c.ID), c.Level, c.SignCount)
 		}
 		if !opts.yes {
 			if err := s.confirmDelete(opts.selector, true); err != nil {
@@ -689,10 +800,6 @@ func (s *credentialService) rekeyVault(kind vaultKind, opts credentialCmdOpts) e
 			return err
 		}
 	}
-
-	if err := s.requireAuth(fmt.Sprintf("Rekey %s vault to %s", kind, newMode)); err != nil {
-		return err
-	}
 	if newMode.needsTPM() {
 		if err := tpmAvailable(); err != nil {
 			return err
@@ -704,6 +811,12 @@ func (s *credentialService) rekeyVault(kind vaultKind, opts credentialCmdOpts) e
 		return err
 	}
 	defer v.close()
+
+	if v.maxLevel() >= levelTPMPAM {
+		if err := s.requireAuth(fmt.Sprintf("Rekey %s vault to %s", kind, newMode)); err != nil {
+			return err
+		}
+	}
 
 	var newPass []byte
 	if newMode.needsPassphrase() {
@@ -728,7 +841,6 @@ func (s *credentialService) rekeyVault(kind vaultKind, opts credentialCmdOpts) e
 		}
 		defer zero(newKey)
 
-		// Verify staged material decrypts and matches every record before touching live files.
 		stagedCheck, err := openTypedVaultFromBytes(canonical, kind, newVaultBytes, newTPMBlob, newPass)
 		if err != nil {
 			return fmt.Errorf("staged rekey verification failed: %w", err)
@@ -739,7 +851,6 @@ func (s *credentialService) rekeyVault(kind vaultKind, opts credentialCmdOpts) e
 			return errors.New("staged rekey verification detected record mismatch")
 		}
 
-		// Save encrypted recovery backup of all live components before replacing them.
 		backupWritten, err = writeBackupFromLiveLocked(canonical, kind, opts.backupPath)
 		if err != nil {
 			return fmt.Errorf("creating pre-rekey recovery backup: %w", err)
@@ -787,15 +898,17 @@ func (s *credentialService) backupVaultBytes(kind vaultKind, opts credentialCmdO
 		return nil, 0, err
 	}
 
-	if err := s.requireAuth(fmt.Sprintf("Back up %s vault", kind)); err != nil {
-		return nil, 0, err
-	}
-
 	v, err := s.openExistingVault(kind, canonical, opts.passFD)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer v.close()
+
+	if v.maxLevel() >= levelTPMPAM {
+		if err := s.requireAuth(fmt.Sprintf("Back up %s vault", kind)); err != nil {
+			return nil, 0, err
+		}
+	}
 
 	var (
 		bundleBytes []byte
@@ -877,15 +990,16 @@ func (s *credentialService) restoreVaultFromBytes(kind vaultKind, opts credentia
 			return "", err
 		}
 	}
-	if _, err := os.Stat(canonical); err == nil && !opts.replace {
-		return "", fmt.Errorf("destination %s vault already exists at %s (pass --replace to overwrite after backup)", kind, canonical)
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	destExists := false
+	if _, err := os.Stat(canonical); err == nil {
+		if !opts.replace {
+			return "", fmt.Errorf("destination %s vault already exists at %s (pass --replace to overwrite after backup)", kind, canonical)
+		}
+		destExists = true
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
 
-	if err := s.requireAuth(fmt.Sprintf("Restore %s vault from backup", kind)); err != nil {
-		return "", err
-	}
 	if bundle.Mode.needsTPM() {
 		if err := tpmAvailable(); err != nil {
 			return "", err
@@ -906,6 +1020,12 @@ func (s *credentialService) restoreVaultFromBytes(kind vaultKind, opts credentia
 		return "", fmt.Errorf("backup verification failed: %w", err)
 	}
 	defer verified.close()
+
+	if destExists || verified.maxLevelLocked() >= levelTPMPAM {
+		if err := s.requireAuth(fmt.Sprintf("Restore %s vault from backup", kind)); err != nil {
+			return "", err
+		}
+	}
 
 	lock, err := acquireVaultLock(canonical)
 	if err != nil {

@@ -87,15 +87,17 @@ var (
 )
 
 type storedCredential struct {
-	ID          []byte    `json:"id"`
-	RPID        string    `json:"rp_id"`
-	RPName      string    `json:"rp_name,omitempty"`
-	UserID      []byte    `json:"user_id"`
-	UserName    string    `json:"user_name,omitempty"`
-	UserDisplay string    `json:"user_display,omitempty"`
-	PrivateKey  []byte    `json:"private_key"` // PKCS#8
-	SignCount   uint32    `json:"sign_count"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID           []byte    `json:"id"`
+	RPID         string    `json:"rp_id"`
+	RPName       string    `json:"rp_name,omitempty"`
+	UserID       []byte    `json:"user_id"`
+	UserName     string    `json:"user_name,omitempty"`
+	UserDisplay  string    `json:"user_display,omitempty"`
+	PrivateKey   []byte    `json:"private_key,omitempty"` // PKCS#8 (empty when level == 2)
+	Level        uint8     `json:"level,omitempty"`
+	LockedSecret []byte    `json:"locked_secret,omitempty"` // passphrase-wrapped PKCS#8 when level == 2
+	SignCount    uint32    `json:"sign_count"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 type vaultContents struct {
@@ -103,12 +105,14 @@ type vaultContents struct {
 }
 
 type passwordRecord struct {
-	Name      string    `json:"name"`
-	Username  string    `json:"username,omitempty"`
-	URL       string    `json:"url,omitempty"`
-	Password  []byte    `json:"password"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Name         string    `json:"name"`
+	Username     string    `json:"username,omitempty"`
+	URL          string    `json:"url,omitempty"`
+	Password     []byte    `json:"password,omitempty"` // empty when level == 2
+	Level        uint8     `json:"level,omitempty"`
+	LockedSecret []byte    `json:"locked_secret,omitempty"` // passphrase-wrapped password when level == 2
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 type passwordVaultContents struct {
@@ -745,6 +749,8 @@ func equalCredentialSlices(a, b []storedCredential) bool {
 			a[i].UserName != b[i].UserName ||
 			a[i].UserDisplay != b[i].UserDisplay ||
 			!bytes.Equal(a[i].PrivateKey, b[i].PrivateKey) ||
+			a[i].Level != b[i].Level ||
+			!bytes.Equal(a[i].LockedSecret, b[i].LockedSecret) ||
 			a[i].SignCount != b[i].SignCount ||
 			!a[i].CreatedAt.Equal(b[i].CreatedAt) {
 			return false
@@ -762,6 +768,8 @@ func equalPasswordSlices(a, b []passwordRecord) bool {
 			a[i].Username != b[i].Username ||
 			a[i].URL != b[i].URL ||
 			!bytes.Equal(a[i].Password, b[i].Password) ||
+			a[i].Level != b[i].Level ||
+			!bytes.Equal(a[i].LockedSecret, b[i].LockedSecret) ||
 			!a[i].CreatedAt.Equal(b[i].CreatedAt) ||
 			!a[i].UpdatedAt.Equal(b[i].UpdatedAt) {
 			return false
@@ -831,6 +839,10 @@ func (v *vault) addCredential(rp rpEntity, user userEntity) (*storedCredential, 
 
 // addCredentialIfNotExcluded rechecks excludeList under the write lock before persisting.
 func (v *vault) addCredentialIfNotExcluded(rp rpEntity, user userEntity, exclude []credentialDescriptor) (*storedCredential, *ecdsa.PrivateKey, bool, error) {
+	return v.addCredentialWithLevel(rp, user, exclude, levelTPMOnly)
+}
+
+func (v *vault) addCredentialWithLevel(rp rpEntity, user userEntity, exclude []credentialDescriptor, level uint8) (*storedCredential, *ecdsa.PrivateKey, bool, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, false, err
@@ -852,6 +864,7 @@ func (v *vault) addCredentialIfNotExcluded(rp rpEntity, user userEntity, exclude
 		UserName:    user.Name,
 		UserDisplay: user.DisplayName,
 		PrivateKey:  pkcs8,
+		Level:       level,
 		SignCount:   0,
 		CreatedAt:   time.Now().UTC(),
 	}
@@ -946,6 +959,10 @@ func (v *vault) bumpSignCount(id []byte) (uint32, error) {
 
 // signAssertionTx revalidates the chosen credential, persists its bumped counter, and signs atomically under lock.
 func (v *vault) signAssertionTx(rpID string, credID []byte, allow []credentialDescriptor, clientDataHash []byte) (storedCredential, uint32, []byte, []byte, error) {
+	return v.signAssertionTxWithKey(rpID, credID, allow, clientDataHash, nil)
+}
+
+func (v *vault) signAssertionTxWithKey(rpID string, credID []byte, allow []credentialDescriptor, clientDataHash []byte, entryPassphrase []byte) (storedCredential, uint32, []byte, []byte, error) {
 	var (
 		chosen   storedCredential
 		count    uint32
@@ -967,7 +984,17 @@ func (v *vault) signAssertionTx(rpID string, credID []byte, allow []credentialDe
 		if idx < 0 {
 			return errors.New("credential no longer present in vault")
 		}
-		priv, err := parsePrivateKey(v.contents.Credentials[idx].PrivateKey)
+		c := v.contents.Credentials[idx]
+		rawKey := c.PrivateKey
+		if c.Level == levelTPMPAMPhrase {
+			unwrapped, uErr := unsealEntrySecret(kindPasskey, passkeyEntryIdentity(c.ID), entryPassphrase, c.LockedSecret)
+			if uErr != nil {
+				return fmt.Errorf("unlocking level-2 passkey: %w", uErr)
+			}
+			defer zero(unwrapped)
+			rawKey = unwrapped
+		}
+		priv, err := parsePrivateKey(rawKey)
 		if err != nil {
 			return fmt.Errorf("stored key unusable: %w", err)
 		}
@@ -1039,17 +1066,50 @@ func (v *vault) count() int {
 	return n
 }
 
+func (v *vault) maxLevelLocked() uint8 {
+	var maxL uint8
+	if v.kind == kindPassword {
+		for _, e := range v.passwords.Entries {
+			if e.Level > maxL {
+				maxL = e.Level
+			}
+		}
+	} else {
+		for _, c := range v.contents.Credentials {
+			if c.Level > maxL {
+				maxL = c.Level
+			}
+		}
+	}
+	return maxL
+}
+
+func (v *vault) maxLevel() uint8 {
+	var maxL uint8
+	if err := v.withExclusiveTx(func() error {
+		maxL = v.maxLevelLocked()
+		return nil
+	}); err != nil {
+		v.mu.Lock()
+		maxL = v.maxLevelLocked()
+		v.mu.Unlock()
+	}
+	return maxL
+}
+
 func cloneCredential(c storedCredential) storedCredential {
 	out := c
 	out.ID = append([]byte(nil), c.ID...)
 	out.UserID = append([]byte(nil), c.UserID...)
 	out.PrivateKey = append([]byte(nil), c.PrivateKey...)
+	out.LockedSecret = append([]byte(nil), c.LockedSecret...)
 	return out
 }
 
 func clonePasswordRecord(r passwordRecord) passwordRecord {
 	out := r
 	out.Password = append([]byte(nil), r.Password...)
+	out.LockedSecret = append([]byte(nil), r.LockedSecret...)
 	return out
 }
 

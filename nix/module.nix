@@ -5,7 +5,7 @@ let
 in
 {
   options.services.secy = {
-    enable = lib.mkEnableOption "secy privileged FIDO2 authenticator and credential broker";
+    enable = lib.mkEnableOption "secy privileged FIDO2 authenticator and Polkit/PAM credential broker";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -14,7 +14,7 @@ in
 
     user = lib.mkOption {
       type = lib.types.str;
-      description = "Login user authorized via SO_PEERCRED and verified via fprintd.";
+      description = "Login user authorized via SO_PEERCRED and authenticated via Polkit/PAM.";
     };
 
     socketPath = lib.mkOption {
@@ -26,19 +26,25 @@ in
     passkeyVault = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/secy/vault.pkv";
-      description = "Passkey vault path owned exclusively by the secy system user.";
+      description = "Passkey vault path under /var/lib/secy.";
     };
 
     passwordVault = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/secy/vault.pkv.passwords";
-      description = "Password vault path owned exclusively by the secy system user.";
+      description = "Password vault path under /var/lib/secy.";
     };
 
     unlockMode = lib.mkOption {
       type = lib.types.enum [ "tpm" "passphrase" "tpm+passphrase" ];
       default = "tpm";
       description = "Unlock mode when initializing the passkey vault.";
+    };
+
+    defaultLevel = lib.mkOption {
+      type = lib.types.enum [ 0 1 2 ];
+      default = 0;
+      description = "Default security level for newly browser-registered passkeys (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase).";
     };
 
     noUHID = lib.mkOption {
@@ -49,43 +55,24 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # Installs the secy binary plus share/polkit-1/actions/com.termworks.secy.policy.
     environment.systemPackages = [ cfg.package ];
 
+    security.polkit.enable = true;
+
     users.groups.secy = { };
-    users.users.secy = {
-      isSystemUser = true;
-      group = "secy";
-      extraGroups = [ "tss" ];
-    };
     # Group membership grants connect access to /run/secy/secy.sock only; /var/lib/secy is 0700.
     users.users.${cfg.user}.extraGroups = [ "secy" ];
 
-    services.fprintd.enable = lib.mkDefault true;
-
-    services.udev.extraRules = lib.mkIf (!cfg.noUHID) ''
-      KERNEL=="uhid", SUBSYSTEM=="misc", GROUP="secy", MODE="0660"
-    '';
-
-    security.polkit.extraRules = ''
-      polkit.addRule(function(action, subject) {
-        if (action.id == "net.reactivated.fprint.device.verify" &&
-            subject.user == "secy") {
-          return polkit.Result.YES;
-        }
-      });
-    '';
-
     systemd.services.secy = {
-      description = "Secy privileged FIDO2 authenticator and credential broker";
-      after = [ "dbus.service" "systemd-udevd.service" ];
-      wants = [ "fprintd.service" ];
+      description = "Secy privileged FIDO2 authenticator and Polkit/PAM credential broker";
+      after = [ "dbus.service" "polkit.service" "systemd-udevd.service" ];
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {
         Type = "simple";
-        User = "secy";
+        User = "root";
         Group = "secy";
-        SupplementaryGroups = [ "tss" ];
         StateDirectory = "secy";
         StateDirectoryMode = "0700";
         RuntimeDirectory = "secy";
@@ -105,11 +92,13 @@ in
             cfg.passwordVault
             "-unlock"
             cfg.unlockMode
+            "-default-level"
+            (toString cfg.defaultLevel)
             "-uv"
-            "fingerprint"
+            "polkit"
             "-uv-strict"
             "-consent"
-            "fingerprint"
+            "pam"
           ]
           ++ lib.optionals cfg.noUHID [ "-no-uhid" ]
         );
