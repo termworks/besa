@@ -34,7 +34,9 @@
         lib = pkgs.lib;
         goToolchain = pkgs.go_1_27;
         buildGoModule = pkgs.buildGoModule.override { go = goToolchain; };
-        version = "0.1.0";
+        version = builtins.head (builtins.match
+          ''.*version[[:space:]]*=[[:space:]]*"([^"]+)".*''
+          (builtins.readFile ./src/main.go));
         commitDate =
           if self ? lastModifiedDate then
             "${builtins.substring 0 4 self.lastModifiedDate}-${builtins.substring 4 2 self.lastModifiedDate}-${builtins.substring 6 2 self.lastModifiedDate}"
@@ -45,7 +47,7 @@
           inherit version;
           src = lib.cleanSource ./.;
           vendorHash = "sha256-xWGXWmJAtlx+bx90iV9KlvesLQ9GAbtVpFrBGf745Es=";
-          subPackages = [ "." ];
+          subPackages = [ "src" ];
           env.CGO_ENABLED = "0";
           ldflags =
             [
@@ -64,6 +66,7 @@
             ];
           doCheck = false;
           postInstall = ''
+            mv "$out/bin/src" "$out/bin/secy"
             install -Dm644 packaging/secy.1 "$out/share/man/man1/secy.1"
             install -Dm644 packaging/completions/secy.bash "$out/share/bash-completion/completions/secy"
             install -Dm644 packaging/completions/_secy "$out/share/zsh/site-functions/_secy"
@@ -73,6 +76,7 @@
               --replace-fail "%h/.local/bin/secy" "$out/bin/secy"
             install -Dm644 packaging/70-uhid-uaccess.rules "$out/lib/udev/rules.d/70-uhid-uaccess.rules"
             install -Dm644 packaging/70-tpmrm-uaccess.rules "$out/lib/udev/rules.d/70-tpmrm-uaccess.rules"
+            install -Dm644 packaging/com.termworks.secy.policy "$out/share/polkit-1/actions/com.termworks.secy.policy"
           '';
           doInstallCheck = true;
           nativeInstallCheckInputs = [ pkgs.binutils ];

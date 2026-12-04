@@ -1,0 +1,265 @@
+package vault
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	recordExportFormat  = "secy-record"
+	recordExportVersion = 1
+
+	MaxRecordFileBytes = 1 << 20
+	MaxNameBytes       = 256
+	MaxFieldBytes      = 2048
+	MaxPasswordBytes   = 65536
+)
+
+type passwordExportEnvelope struct {
+	Format  string         `json:"format"`
+	Version int            `json:"version"`
+	Kind    string         `json:"kind"`
+	Record  PasswordRecord `json:"record"`
+}
+
+// PasswordMetadata is a secret-free projection used for listing.
+type PasswordMetadata struct {
+	Name      string    `json:"name"`
+	Username  string    `json:"username,omitempty"`
+	URL       string    `json:"url,omitempty"`
+	Level     uint8     `json:"level"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ToPasswordMetadata projects a password record without secret material.
+func ToPasswordMetadata(r PasswordRecord) PasswordMetadata {
+	return PasswordMetadata{
+		Name:      r.Name,
+		Username:  r.Username,
+		URL:       r.URL,
+		Level:     r.Level,
+		CreatedAt: r.CreatedAt,
+		UpdatedAt: r.UpdatedAt,
+	}
+}
+
+// ValidateTextField checks UTF-8 validity, byte length, and forbids control runes.
+func ValidateTextField(label, val string, maxLen int, allowEmpty bool) error {
+	if !allowEmpty && val == "" {
+		return fmt.Errorf("%s must not be empty", label)
+	}
+	if len(val) > maxLen {
+		return fmt.Errorf("%s exceeds maximum length of %d bytes", label, maxLen)
+	}
+	if !utf8.ValidString(val) {
+		return fmt.Errorf("%s is not valid UTF-8", label)
+	}
+	for _, r := range val {
+		if r == 0 || unicode.IsControl(r) {
+			return fmt.Errorf("%s must not contain control characters", label)
+		}
+	}
+	return nil
+}
+
+// ValidatePasswordRecord checks fields, level constraints, and optional timestamps.
+func ValidatePasswordRecord(r PasswordRecord, requireTimestamps bool) error {
+	if err := ValidateTextField("password name", r.Name, MaxNameBytes, false); err != nil {
+		return err
+	}
+	if err := ValidateTextField("username", r.Username, MaxFieldBytes, true); err != nil {
+		return err
+	}
+	if err := ValidateTextField("url", r.URL, MaxFieldBytes, true); err != nil {
+		return err
+	}
+	if r.Level > LevelTPMPAMPhrase {
+		return fmt.Errorf("invalid security level %d (want 0, 1, or 2)", r.Level)
+	}
+	if r.Level == LevelTPMPAMPhrase && len(r.LockedSecret) > 0 {
+		if len(r.Password) > 0 {
+			return errors.New("level-2 stored password must not carry plaintext password")
+		}
+	} else {
+		if len(r.Password) == 0 {
+			return errors.New("password must not be empty")
+		}
+		if len(r.Password) > MaxPasswordBytes {
+			return fmt.Errorf("password exceeds maximum length of %d bytes", MaxPasswordBytes)
+		}
+	}
+	if requireTimestamps {
+		if r.CreatedAt.IsZero() {
+			return errors.New("password record created_at must not be zero")
+		}
+		if r.UpdatedAt.IsZero() {
+			return errors.New("password record updated_at must not be zero")
+		}
+	}
+	return nil
+}
+
+// MarshalPasswordExport encodes an unlocked password record into export JSON.
+func MarshalPasswordExport(r PasswordRecord) ([]byte, error) {
+	if len(r.Password) == 0 {
+		return nil, errors.New("cannot export password record without unlocked password bytes")
+	}
+	clean := clonePasswordRecord(r)
+	clean.LockedSecret = nil
+	if err := ValidatePasswordRecord(clean, false); err != nil {
+		return nil, err
+	}
+	env := passwordExportEnvelope{
+		Format:  recordExportFormat,
+		Version: recordExportVersion,
+		Kind:    string(KindPassword),
+		Record:  clean,
+	}
+	out, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+// UnmarshalPasswordExport decodes and validates a password export JSON envelope.
+func UnmarshalPasswordExport(raw []byte) (PasswordRecord, error) {
+	if len(raw) == 0 {
+		return PasswordRecord{}, errors.New("password import input is empty")
+	}
+	if len(raw) > MaxRecordFileBytes {
+		return PasswordRecord{}, fmt.Errorf("password import exceeds maximum size of %d bytes", MaxRecordFileBytes)
+	}
+	var env passwordExportEnvelope
+	if err := DecodeStrictJSON(raw, &env); err != nil {
+		return PasswordRecord{}, fmt.Errorf("invalid password record JSON: %w", err)
+	}
+	if env.Format != recordExportFormat {
+		return PasswordRecord{}, fmt.Errorf("unexpected record format %q (want %q)", env.Format, recordExportFormat)
+	}
+	if env.Version != recordExportVersion {
+		return PasswordRecord{}, fmt.Errorf("unsupported record version %d", env.Version)
+	}
+	if env.Kind != string(KindPassword) {
+		return PasswordRecord{}, fmt.Errorf("record kind is %q, expected %q", env.Kind, KindPassword)
+	}
+	if err := ValidatePasswordRecord(env.Record, false); err != nil {
+		return PasswordRecord{}, err
+	}
+	now := time.Now().UTC()
+	if env.Record.CreatedAt.IsZero() {
+		env.Record.CreatedAt = now
+	}
+	if env.Record.UpdatedAt.IsZero() {
+		env.Record.UpdatedAt = env.Record.CreatedAt
+	}
+	return env.Record, nil
+}
+
+// AddPassword inserts or replaces a password record under lock.
+func (v *Vault) AddPassword(rec PasswordRecord, replace bool) error {
+	if err := ValidatePasswordRecord(rec, false); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	return v.WithExclusiveTx(func() error {
+		if v.kind != KindPassword {
+			return errors.New("not a password vault")
+		}
+		idx := -1
+		for i, existing := range v.passwords.Entries {
+			if existing.Name == rec.Name {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 && !replace {
+			return fmt.Errorf("password %q already exists (use --replace to overwrite)", rec.Name)
+		}
+		entry := clonePasswordRecord(rec)
+		if idx >= 0 {
+			if entry.CreatedAt.IsZero() {
+				entry.CreatedAt = v.passwords.Entries[idx].CreatedAt
+			}
+			if entry.UpdatedAt.IsZero() {
+				entry.UpdatedAt = now
+			}
+			v.passwords.Entries[idx] = entry
+		} else {
+			if entry.CreatedAt.IsZero() {
+				entry.CreatedAt = now
+			}
+			if entry.UpdatedAt.IsZero() {
+				entry.UpdatedAt = entry.CreatedAt
+			}
+			v.passwords.Entries = append(v.passwords.Entries, entry)
+		}
+		return v.saveLocked()
+	})
+}
+
+// ListPasswords returns cloned password records from disk under lock.
+func (v *Vault) ListPasswords() ([]PasswordRecord, error) {
+	var out []PasswordRecord
+	err := v.WithExclusiveTx(func() error {
+		if v.kind != KindPassword {
+			return errors.New("not a password vault")
+		}
+		out = make([]PasswordRecord, len(v.passwords.Entries))
+		for i, e := range v.passwords.Entries {
+			out[i] = clonePasswordRecord(e)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// GetPassword retrieves a cloned password record by exact name.
+func (v *Vault) GetPassword(name string) (PasswordRecord, error) {
+	if err := ValidateTextField("password name", name, MaxNameBytes, false); err != nil {
+		return PasswordRecord{}, err
+	}
+	var found PasswordRecord
+	err := v.WithExclusiveTx(func() error {
+		if v.kind != KindPassword {
+			return errors.New("not a password vault")
+		}
+		for _, e := range v.passwords.Entries {
+			if e.Name == name {
+				found = clonePasswordRecord(e)
+				return nil
+			}
+		}
+		return fmt.Errorf("password %q not found", name)
+	})
+	return found, err
+}
+
+// RemovePasswords removes password records matching pred and persists the vault.
+func (v *Vault) RemovePasswords(pred func(PasswordRecord) bool) ([]PasswordRecord, error) {
+	var gone []PasswordRecord
+	err := v.WithExclusiveTx(func() error {
+		if v.kind != KindPassword {
+			return errors.New("not a password vault")
+		}
+		var kept []PasswordRecord
+		for _, e := range v.passwords.Entries {
+			if pred(e) {
+				gone = append(gone, clonePasswordRecord(e))
+			} else {
+				kept = append(kept, e)
+			}
+		}
+		if len(gone) == 0 {
+			return nil
+		}
+		v.passwords.Entries = kept
+		return v.saveLocked()
+	})
+	return gone, err
+}

@@ -9,7 +9,8 @@ top-level README.
 | `70-uhid-uaccess.rules` | `/usr/lib/udev/rules.d/` (user-service mode) |
 | `70-tpmrm-uaccess.rules` | `/usr/lib/udev/rules.d/` (user-service mode with TPM unlock) |
 | `70-uhid-secy.rules` | `/usr/lib/udev/rules.d/` (privileged system-broker mode) |
-| `50-secy-fprintd.rules` | `/etc/polkit-1/rules.d/` (privileged system-broker mode) |
+| `com.termworks.secy.policy` | `/usr/share/polkit-1/actions/` (Polkit/PAM verification for level 1/2) |
+| `50-secy-fprintd.rules` | `/etc/polkit-1/rules.d/` (optional direct `-uv fingerprint` mode) |
 | `secy.service` | `/usr/lib/systemd/user/` (user-service mode) |
 | `secy-system.service` | `/etc/systemd/system/secy.service` (privileged system-broker mode) |
 | `user@.service.d-20-memlock.conf` | `/etc/systemd/system/user@.service.d/20-memlock.conf` |
@@ -18,7 +19,7 @@ top-level README.
 | `completions/_secy` | `/usr/share/zsh/site-functions/_secy` |
 | `completions/secy.fish` | `/usr/share/fish/vendor_completions.d/secy.fish` |
 
-For NixOS, `flake.nix` exports `nixosModules.secy` (`services.secy.enable = true; services.secy.user = "<username>";`), which provisions the isolated `secy` system user, `/var/lib/secy` (`0700`), `/run/secy/secy.sock`, the `fprintd` polkit rule, and `/dev/uhid` udev rule automatically.
+For NixOS, `flake.nix` exports `nixosModules.secy` (`services.secy.enable = true; services.secy.user = "<username>";`), which provisions the locked-down broker service, `/var/lib/secy` (`0700`), `/run/secy/secy.sock`, the `com.termworks.secy.authenticate` Polkit policy, and `/dev/uhid` udev rule automatically.
 
 Both udev rules are mandatory for the features they enable, not optional
 extras. A package that installs only the binary will look broken: `/dev/uhid`

@@ -13,13 +13,13 @@ _secy() {
 	local top="password passkey serve tpm-selftest version help"
 	local actions="init add list get delete rekey backup restore export import"
 	local modes="passphrase tpm tpm+passphrase"
-	local uv="fingerprint prompt"
-	local consent="prompt fingerprint"
+	local uv="polkit fingerprint prompt"
+	local consent="pam fingerprint prompt"
 
-	local cred_opts="--vault --socket --local --unlock --passphrase-fd --new-passphrase-fd --input --output --backup --json --replace --yes --all --mlock --mlock=false --help"
+	local cred_opts="--vault --socket --local --unlock --level --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --json --replace --yes --all --mlock --mlock=false --help"
 	local pw_add_opts="$cred_opts --username --url --password-fd"
-	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -mlock -mlock=false -auto-approve -passphrase-fd -v -broker -broker-socket -broker-user -no-uhid -h"
-	local opts="-vault -password-vault -unlock -rekey -uv -uv-strict -consent -uv-grace
+	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -default-level -mlock -mlock=false -auto-approve -passphrase-fd -v -broker -broker-socket -broker-user -no-uhid -h"
+	local opts="-vault -password-vault -unlock -rekey -uv -uv-strict -consent -uv-grace -default-level
 		-mlock -mlock=false -list -forget -auto-approve
 		-passphrase-fd -new-passphrase-fd -tpm-selftest -v -broker -broker-socket -broker-user -no-uhid -version -h"
 

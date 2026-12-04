@@ -5,8 +5,8 @@
 
 local -a modes uv consent top_cmds cred_actions
 modes=(passphrase tpm tpm+passphrase)
-uv=(fingerprint prompt)
-consent=(prompt fingerprint)
+uv=(polkit fingerprint prompt)
+consent=(pam fingerprint prompt)
 top_cmds=(
 	'password:manage encrypted passwords'
 	'passkey:manage encrypted passkeys'
@@ -45,8 +45,10 @@ password|passkey)
 		'--socket[secy serve broker socket path]:socket:_files'
 		'--local[force direct local vault access]'
 		'--unlock[unlock mode for init]:mode:($modes)'
+		'--level[entry security level (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)]:level:(0 1 2)'
 		'--passphrase-fd[read vault or backup passphrase from fd]:fd:(0)'
 		'--new-passphrase-fd[read new passphrase for rekey from fd]:fd:(0)'
+		'--entry-passphrase-fd[read level-2 entry passphrase from fd]:fd:(0)'
 		'--input[input JSON record or backup file]:file:_files'
 		'--output[output destination file (mode 0600)]:file:_files'
 		'--backup[explicit path for automatic recovery backup]:file:_files'
@@ -78,6 +80,7 @@ serve)
 		'-uv-strict[deny when the fingerprint sensor is unusable]' \
 		'-consent[how to take consent]:method:($consent)' \
 		'-uv-grace[reuse a fingerprint scan for the same site]:duration:(0 5s 10s)' \
+	'-default-level[default security level for browser-registered passkeys]:level:(0 1 2)' \
 		'-mlock=-[lock memory against swap (default true)]::bool:(true false)' \
 		'-auto-approve[approve every request without prompting (testing only)]' \
 		'-passphrase-fd[read the vault passphrase from this file descriptor]:fd:(0)' \
@@ -100,6 +103,7 @@ _arguments -S \
 	'-uv-strict[deny when the fingerprint sensor is unusable]' \
 	'-consent[how to take consent]:method:($consent)' \
 	'-uv-grace[reuse a fingerprint scan for the same site]:duration:(0 5s 10s)' \
+	'-default-level[default security level for browser-registered passkeys]:level:(0 1 2)' \
 	'-mlock=-[lock memory against swap (default true)]::bool:(true false)' \
 	'-list[list stored passkeys, then exit]' \
 	'-forget[delete passkeys by site or credential id prefix]:site or prefix:' \

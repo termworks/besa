@@ -4,23 +4,18 @@ local NAME = "secy"
 local MODULE = oslo.fs.read("go.mod"):match("^module%s+(%S+)")
 assert(MODULE, "go.mod is missing its module line")
 
-local function detect_version()
-  local tag = oslo.run{ "git", "describe", "--tags", "--abbrev=0", capture = true }
-  if tag.ok and tag.out then
-    local v = tag.out:gsub("%s+$", ""):gsub("^v", "")
-    if v ~= "" then return v end
-  end
-  return "dev"
-end
+local VERSION = oslo.fs.read("src/main.go"):match('version%s*=%s*"([^"]+)"')
+assert(VERSION, "src/main.go is missing its version line")
 
-local VERSION = detect_version()
 local BIN = NAME
 local RAW = "target/" .. NAME
-local ENTRY = "."
+local ENTRY = "./src"
 local PREFIX = os.getenv("PREFIX") or (os.getenv("HOME") .. "/.local")
 
 local SOURCES = {
-  "*.go",
+  "src/*.go",
+  "src/**/*.go",
+  "src/**/**/*.go",
   "go.mod",
   "go.sum",
 }
@@ -141,12 +136,12 @@ make.recipe{
 make.recipe{
   name = "ctaptest",
   desc = "build the standalone CTAP2 test client",
-  inputs = { "cmd/ctaptest/*.go", "go.mod", "go.sum" },
+  inputs = { "src/ctaptest/*.go", "go.mod", "go.sum" },
   outputs = { "ctaptest" },
   stale = "content",
   run = function()
     oslo.env.set("CGO_ENABLED", "0")
-    sh.go("build", "-trimpath", "-o", "ctaptest", "./cmd/ctaptest")
+    sh.go("build", "-trimpath", "-o", "ctaptest", "./src/ctaptest")
   end,
 }
 
@@ -226,14 +221,14 @@ make.recipe{
 make.recipe{
   name = "fmt",
   desc = "format Go source files",
-  run = function() sh.gofmt("-w", "-s", ".") end,
+  run = function() sh.gofmt("-w", "-s", "src") end,
 }
 
 make.recipe{
   name = "fmt-check",
   desc = "verify Go formatting",
   run = function()
-    local listed = oslo.run{ "gofmt", "-l", "-s", ".", capture = true }
+    local listed = oslo.run{ "gofmt", "-l", "-s", "src", capture = true }
     assert(listed.ok, "gofmt failed")
     local unformatted = (listed.out or ""):gsub("%s+$", "")
     assert(unformatted == "", "gofmt needed on: " .. unformatted:gsub("\n", " "))
