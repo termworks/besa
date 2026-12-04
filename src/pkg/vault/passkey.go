@@ -289,6 +289,43 @@ func (v *Vault) UpdatePasskey(id []byte, fn func(*StoredCredential) error) (Stor
 	return updated, err
 }
 
+// UpdatePasskeysBatch applies level/secret updates to multiple passkeys in one atomic save.
+func (v *Vault) UpdatePasskeysBatch(updates map[string]StoredCredential) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	return v.WithExclusiveTx(func() error {
+		if v.kind != KindPasskey {
+			return errors.New("not a passkey vault")
+		}
+		seen := make(map[string]bool, len(updates))
+		next := make([]StoredCredential, len(v.contents.Credentials))
+		for i, cur := range v.contents.Credentials {
+			key := hex.EncodeToString(cur.ID)
+			upd, ok := updates[key]
+			if !ok {
+				next[i] = cur
+				continue
+			}
+			cand := cloneCredential(cur)
+			cand.Level = upd.Level
+			cand.PrivateKey = append([]byte(nil), upd.PrivateKey...)
+			cand.LockedSecret = append([]byte(nil), upd.LockedSecret...)
+			cand.RecoverySecret = append([]byte(nil), upd.RecoverySecret...)
+			if err := ValidatePasskeyRecord(cand); err != nil {
+				return fmt.Errorf("passkey %s: %w", CredIDPrefix(cur.ID), err)
+			}
+			next[i] = cand
+			seen[key] = true
+		}
+		if len(seen) != len(updates) {
+			return errors.New("one or more target passkeys were not found")
+		}
+		v.contents.Credentials = next
+		return v.saveLocked()
+	})
+}
+
 // MatchPasskeys selects credentials by hex ID, hex prefix, RP ID, or hierarchical path.
 func MatchPasskeys(creds []StoredCredential, selector string) []StoredCredential {
 	needle := strings.ToLower(strings.Trim(strings.TrimSpace(selector), "/"))

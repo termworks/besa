@@ -337,6 +337,44 @@ func (v *Vault) UpdatePassword(name string, fn func(*PasswordRecord) error) (Pas
 	return updated, err
 }
 
+// UpdatePasswordsBatch applies level/secret updates to multiple password records in one atomic save.
+func (v *Vault) UpdatePasswordsBatch(updates map[string]PasswordRecord) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	return v.WithExclusiveTx(func() error {
+		if v.kind != KindPassword {
+			return errors.New("not a password vault")
+		}
+		now := time.Now().UTC()
+		seen := make(map[string]bool, len(updates))
+		next := make([]PasswordRecord, len(v.passwords.Entries))
+		for i, cur := range v.passwords.Entries {
+			upd, ok := updates[cur.Name]
+			if !ok {
+				next[i] = cur
+				continue
+			}
+			cand := clonePasswordRecord(cur)
+			cand.Level = upd.Level
+			cand.Password = append([]byte(nil), upd.Password...)
+			cand.LockedSecret = append([]byte(nil), upd.LockedSecret...)
+			cand.RecoverySecret = append([]byte(nil), upd.RecoverySecret...)
+			cand.UpdatedAt = now
+			if err := ValidatePasswordRecord(cand, true); err != nil {
+				return fmt.Errorf("password %q: %w", cur.Name, err)
+			}
+			next[i] = cand
+			seen[cur.Name] = true
+		}
+		if len(seen) != len(updates) {
+			return errors.New("one or more target passwords were not found")
+		}
+		v.passwords.Entries = next
+		return v.saveLocked()
+	})
+}
+
 // MovePasswordFolder renames all entries under srcPrefix/ to dstPrefix/ atomically.
 func (v *Vault) MovePasswordFolder(srcPrefix, dstPrefix string, replace bool) (int, error) {
 	if srcPrefix == "" || dstPrefix == "" {

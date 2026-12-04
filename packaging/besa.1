@@ -68,7 +68,7 @@ Case-insensitive substring search across non-secret paths and metadata.
 Move or rename a password entry or folder prefix, or assign/clear a passkey display group.
 .TP
 .B level
-Change an existing entry's security level (\fB0\fR, \fB1\fR, \fB2\fR, or \fB3\fR), enforcing PAM authentication when moving to or from level 1/2.
+Change security level (\fB0\fR, \fB1\fR, \fB2\fR, or \fB3\fR) for one or more entries in a single atomic save, accepting exact paths, folder prefixes (\fBdevices/\fR), globs (\fBdevices/*/bresilla\fR, \fBservices/**/db\fR), or multiple selectors. Enforces PAM authentication when moving to or from level 1/2/3.
 .TP
 .B recipients
 List, add, or remove age recipients on a \fBModeAge\fR vault (\fBlist\fR, \fBadd REC\fR, \fBremove SEL\fR) and audit whether all recipients are post-quantum.
