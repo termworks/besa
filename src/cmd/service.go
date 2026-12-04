@@ -314,7 +314,7 @@ func (s *credentialService) initVault(kind vault.Kind, opts credentialCmdOpts) e
 		if err != nil {
 			return err
 		}
-		extraRecs, err := parseRecipientFlags(opts.recipients, opts.role, opts.label)
+		extraRecs, err := parseRecipientFlags(opts.recipients, opts.role)
 		if err != nil {
 			return err
 		}
@@ -968,7 +968,7 @@ func (s *credentialService) rekeyVault(kind vault.Kind, opts credentialCmdOpts) 
 		if err != nil {
 			return err
 		}
-		extraRecs, err := parseRecipientFlags(opts.recipients, opts.role, opts.label)
+		extraRecs, err := parseRecipientFlags(opts.recipients, opts.role)
 		if err != nil {
 			return err
 		}

@@ -37,9 +37,9 @@ func TestAgeCLIFullLifecycleAndMultiPCEnroll(t *testing.T) {
 		t.Fatalf("pw init --unlock age: %s", stderr)
 	}
 
-	// Recipients audit reports 100% PQ
+	// Recipients audit reports 100% PQ, distinct yubikey label, and shortened PQ strings
 	code, recOut, recErr := h.run("pw", "recipients", "--vault", pwVault)
-	if code != 0 || !strings.Contains(recOut, "core-l0") || !strings.Contains(recOut, "core-l1") || !strings.Contains(recErr, "100% PQ") {
+	if code != 0 || !strings.Contains(recOut, "core-l0") || !strings.Contains(recOut, "core-l1") || !strings.Contains(recOut, "yubikey") || !strings.Contains(recOut, "...") || !strings.Contains(recErr, "100% PQ") {
 		t.Fatalf("pw recipients: code=%d out=%q err=%q", code, recOut, recErr)
 	}
 

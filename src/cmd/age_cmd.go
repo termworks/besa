@@ -51,7 +51,14 @@ func parsePCRSpecs(specs []string) ([]int, error) {
 	return out, nil
 }
 
-func parseRecipientFlags(raws []string, defaultRole, defaultLabel string) ([]vault.RecipientRecord, error) {
+func shortRecipient(s string) string {
+	if len(s) <= 44 {
+		return s
+	}
+	return s[:24] + "..." + s[len(s)-12:]
+}
+
+func parseRecipientFlags(raws []string, defaultRole string) ([]vault.RecipientRecord, error) {
 	if defaultRole == "" {
 		defaultRole = agevault.RoleYubiKey
 	}
@@ -59,7 +66,7 @@ func parseRecipientFlags(raws []string, defaultRole, defaultLabel string) ([]vau
 	out := make([]vault.RecipientRecord, 0, len(raws))
 	for i, raw := range raws {
 		s := strings.TrimSpace(raw)
-		label := defaultLabel
+		label := ""
 		rec := s
 		if eq := strings.IndexByte(s, '='); eq > 0 && !strings.HasPrefix(s, "age1") && !strings.HasPrefix(s, "ssh-") {
 			label = strings.TrimSpace(s[:eq])
@@ -309,7 +316,7 @@ func (s *credentialService) manageRecipients(kind vault.Kind, opts credentialCmd
 				ui.SanitizeTerminalText(r.Role),
 				pqFlag,
 				pcrStr,
-				ui.SanitizeTerminalText(r.Recipient))
+				shortRecipient(ui.SanitizeTerminalText(r.Recipient)))
 		}
 		if allPQ, classical := agevault.AuditPostQuantum(allStrings); allPQ {
 			s.diagf("post-quantum status: 100%% PQ (ML-KEM-768 + X25519)")
