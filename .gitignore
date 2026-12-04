@@ -1,8 +1,40 @@
-# Build output
-/llavero
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/secy
+/secy.new
 /ctaptest
+/bin
+/build
+/target
+/dist
 
-# Never commit a vault or its sealed TPM blob, even a test one.
+# Test binary and coverage output
+*.test
+*.out
+/coverage.out
+
+# Nix / direnv / devbox
+/result
+/result-*
+/.direnv
+/.devbox
+
+# Editors / debuggers
+/.vscode/
+/__debug_bin
+compile_commands.json
+.complog
+.quickfix
+
+# Local planning / agent scratch
+PLAN*.md
+plans/
+
+# Vault files
 *.pkv
 *.pkv.tpm
 *.pkv.bak-*
