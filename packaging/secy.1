@@ -3,9 +3,9 @@
 secy \- software FIDO2 authenticator and encrypted password/passkey manager for Linux
 .SH SYNOPSIS
 .B secy
-.BR password | passkey
+.BR password | pw | passkey | pk
 .I ACTION
-[\fIOPTION\fR]... [\fIARG\fR]
+[\fIOPTION\fR]... [\fIARG\fR]...
 .br
 .B secy serve
 [\fIOPTION\fR]...
@@ -36,29 +36,50 @@ Create an empty encrypted vault with
 .BR \-\-unlock
 (\fBpassphrase\fR, \fBtpm\fR, or \fBtpm+passphrase\fR).
 .TP
-.B add
-Store an interactively entered password (\fBsecy password add NAME\fR) or import
-a full versioned JSON record (\fB\-\-input FILE\fR; \fB\-\fR reads stdin).
+.B add \fR(\fBinsert\fR, \fBimport\fR)
+Store an interactively entered password (\fBsecy password add path/to/secret\fR),
+a multi-line gopass document (\fB\-\-multiline\fR), a raw file (\fB\-\-file FILE\fR),
+or a full versioned JSON record (\fB\-\-input FILE\fR; \fB\-\fR reads stdin).
 For passkeys, \fBadd\fR imports the complete record including its P-256 private
 key; importing does not register a passkey with a website.
-Use \fB\-\-replace\fR to overwrite an existing record (including metadata).
+Use \fB\-\-replace\fR to overwrite an existing record.
 .TP
-.B list
-List non-secret metadata.
-\fB\-\-json\fR prints a JSON array (\fB[]\fR when empty) and never includes
-passwords or private keys.
+.B list \fR(\fBls\fR)
+List non-secret metadata as a gopass-style hierarchy tree (optionally filtered by \fIPREFIX\fR).
+Pass \fB\-\-table\fR (\fB\-\-flat\fR) for aligned columns or \fB\-\-json\fR for a JSON array (\fB[]\fR when empty); never includes passwords or private keys.
 .TP
-.B get
+.B get \fR(\fBexport\fR)
 Retrieve a secret record for an unambiguous single match.
-\fBsecy password get NAME\fR writes exact password bytes without a trailing
-newline; \fB\-\-json\fR exports the full record envelope.
-\fBsecy passkey get SELECTOR\fR exports the complete passkey record including
-its private key.
+\fBsecy password get PATH\fR writes line 1 (exact password bytes without a trailing newline);
+pass \fB\-\-full\fR for the entire multi-line body, \fB\-\-field KEY\fR for a \fBkey: value\fR line,
+\fB\-\-clip\fR to copy to clipboard, or \fB\-\-json\fR to export the full record envelope.
+\fBsecy passkey get SELECTOR\fR exports the complete passkey record including its private key.
 .TP
-.B delete
+.B delete \fR(\fBrm\fR)
 Delete selected records after showing every affected entry.
-Requires \fB\-\-all\fR when a selector matches multiple records, and typed
+Requires \fB\-\-all\fR when a selector matches a folder or multiple records, and typed
 confirmation unless \fB\-\-yes\fR is set.
+.TP
+.B find \fR(\fBsearch\fR, \fBgrep\fR)
+Case-insensitive substring search across non-secret paths and metadata.
+.TP
+.B mv \fR(\fBmove\fR, \fBrename\fR)
+Move or rename a password entry or folder prefix, or assign/clear a passkey display group.
+.TP
+.B level
+Change an existing entry's security level (\fB0\fR, \fB1\fR, or \fB2\fR), enforcing PAM authentication when moving to or from level 1/2.
+.TP
+.B show
+(\fBpassword\fR only) Print the full multi-line gopass document (\fB\-\-only\fR for line 1, \fB\-\-field KEY\fR, or \fB\-\-clip\fR).
+.TP
+.B edit
+(\fBpassword\fR only) Edit a password document in \fB$VISUAL\fR/\fB$EDITOR\fR using a RAM-only mode-0600 file in \fI/dev/shm\fR, syncing \fBusername:\fR/\fBurl:\fR metadata on save.
+.TP
+.B generate \fR(\fBgen\fR)
+(\fBpassword\fR only) Generate a random password (default 24 chars) and store it at \fIPATH\fR, preserving lines 2+ when \fB\-\-replace\fR updates an existing entry.
+.TP
+.B cp \fR(\fBcopy\fR)
+(\fBpassword\fR only) Copy a password entry to a new path.
 .TP
 .B rekey
 Change unlock mode and/or rotate the master passphrase (including same-mode
@@ -139,6 +160,33 @@ Password site URL (\fBpassword add\fR without \fB\-\-input\fR).
 .TP
 .BI \-\-password-fd " N"
 Read raw password line from file descriptor \fIN\fR (\fBpassword add\fR).
+.TP
+.B \-\-table\fR, \fB\-\-flat
+Print aligned columns instead of the default hierarchy tree (\fBlist\fR).
+.TP
+.B \-\-full
+Print the entire multi-line password body instead of line 1 (\fBpassword get\fR).
+.TP
+.B \-o\fR, \fB\-\-only
+Print line 1 only (\fBpassword show\fR).
+.TP
+.BI \-f\fR, \fB\-\-field " KEY"
+Print a \fBkey: value\fR field from lines 2+ (\fBpassword get\fR / \fBshow\fR).
+.TP
+.B \-c\fR, \fB\-\-clip
+Copy password to clipboard with 45s auto-clear (\fBpassword get\fR / \fBshow\fR / \fBgenerate\fR).
+.TP
+.B \-m\fR, \fB\-\-multiline
+Read a multi-line secret document from stdin (\fBpassword add\fR).
+.TP
+.BI \-\-file " FILE"
+Store raw file bytes verbatim (\fBpassword add\fR, \fB\-\fR for stdin).
+.TP
+.BI \-l\fR, \fB\-\-length " N"
+Generated password length between 8 and 256 (\fBpassword generate\fR, default 24).
+.TP
+.B \-\-no-symbols
+Omit punctuation characters when generating passwords (\fBpassword generate\fR).
 .SH SERVE AND LEGACY OPTIONS
 Single-dash flags are supported on \fBsecy serve\fR and as backward-compatible
 root aliases:

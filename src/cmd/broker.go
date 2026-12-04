@@ -36,12 +36,20 @@ type brokerRequest struct {
 	Kind       string `json:"kind"`
 	Action     string `json:"action"`
 	Selector   string `json:"selector,omitempty"`
+	Target     string `json:"target,omitempty"`
 	Unlock     string `json:"unlock,omitempty"`
 	Level      uint8  `json:"level,omitempty"`
 	LevelSet   bool   `json:"level_set,omitempty"`
 	Username   string `json:"username,omitempty"`
 	URL        string `json:"url,omitempty"`
+	Field      string `json:"field,omitempty"`
 	JSONOut    bool   `json:"json,omitempty"`
+	Table      bool   `json:"table,omitempty"`
+	Full       bool   `json:"full,omitempty"`
+	Only       bool   `json:"only,omitempty"`
+	Multiline  bool   `json:"multiline,omitempty"`
+	NoSymbols  bool   `json:"no_symbols,omitempty"`
+	GenLength  int    `json:"gen_length,omitempty"`
 	Replace    bool   `json:"replace,omitempty"`
 	Yes        bool   `json:"yes,omitempty"`
 	All        bool   `json:"all,omitempty"`
@@ -306,7 +314,11 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 		defer v.Close()
 		info := brokerEntryInfo{}
 		if kind == vault.KindPassword {
-			if rec, gErr := v.GetPassword(req.Selector); gErr == nil {
+			sel := req.Selector
+			if norm, nErr := vault.NormalizePath(sel); nErr == nil {
+				sel = norm
+			}
+			if rec, gErr := v.GetPassword(sel); gErr == nil {
 				info.Exists = true
 				info.Level = rec.Level
 				harden.Zero(rec.Password)
@@ -366,12 +378,23 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 		passwordFD:  -1,
 		username:    req.Username,
 		url:         req.URL,
+		field:       req.Field,
 		jsonOut:     req.JSONOut,
+		table:       req.Table,
+		full:        req.Full,
+		only:        req.Only,
+		multiline:   req.Multiline,
+		noSymbols:   req.NoSymbols,
+		genLength:   req.GenLength,
 		replace:     req.Replace,
 		yes:         req.Yes,
 		all:         req.All,
 		mlock:       false,
 		selector:    req.Selector,
+		target:      req.Target,
+	}
+	if opts.genLength == 0 {
+		opts.genLength = 24
 	}
 	if len(req.Passphrase) > 0 {
 		opts.passFD = 10
@@ -385,7 +408,7 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 	if len(req.EntryPass) > 0 {
 		opts.entryPassFD = 13
 	}
-	if len(req.InputBytes) > 0 && req.Action == "add" {
+	if len(req.InputBytes) > 0 && req.Action == "add" && !req.Multiline {
 		opts.inputPath = "-"
 	}
 
@@ -405,6 +428,18 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 		opErr = svc.listRecords(kind, opts)
 	case "get":
 		opErr = svc.getRecord(kind, opts)
+	case "show":
+		opErr = svc.showPassword(opts)
+	case "generate":
+		opErr = svc.generatePassword(opts)
+	case "cp":
+		opErr = svc.copyPassword(opts)
+	case "mv":
+		opErr = svc.moveRecords(kind, opts)
+	case "find":
+		opErr = svc.findRecords(kind, opts)
+	case "level":
+		opErr = svc.setRecordLevel(kind, opts)
 	case "delete":
 		if !opts.yes {
 			opErr = errors.New("broker delete requires client confirmation")
@@ -512,6 +547,10 @@ func brokerCall(socketPath string, req brokerRequest) (*brokerResponse, error) {
 	_ = conn.SetDeadline(time.Now().Add(brokerIOTimeout))
 
 	if err := writeBrokerFrame(conn, &req); err != nil {
+		var resp brokerResponse
+		if rErr := readBrokerFrame(conn, &resp); rErr == nil {
+			return &resp, nil
+		}
 		return nil, fmt.Errorf("sending broker request: %w", err)
 	}
 	var resp brokerResponse
@@ -540,16 +579,28 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		}
 	}
 
+	if action == "edit" {
+		return runBrokerEditPassword(svc, socketPath, opts)
+	}
+
 	req := brokerRequest{
 		Kind:       string(kind),
 		Action:     action,
 		Selector:   opts.selector,
+		Target:     opts.target,
 		Unlock:     opts.unlock,
 		Level:      opts.level,
 		LevelSet:   opts.levelSet,
 		Username:   opts.username,
 		URL:        opts.url,
+		Field:      opts.field,
 		JSONOut:    opts.jsonOut,
+		Table:      opts.table,
+		Full:       opts.full,
+		Only:       opts.only,
+		Multiline:  opts.multiline || opts.filePath != "",
+		NoSymbols:  opts.noSymbols,
+		GenLength:  opts.genLength,
 		Replace:    opts.replace,
 		Yes:        opts.yes,
 		All:        opts.all,
@@ -563,6 +614,18 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 			maxBytes = vault.MaxBackupBytes
 		}
 		raw, err := svc.readInputBytes(opts.inputPath, maxBytes)
+		if err != nil {
+			return err
+		}
+		req.InputBytes = raw
+	} else if opts.filePath != "" {
+		raw, err := svc.readInputBytes(opts.filePath, vault.MaxPasswordBytes)
+		if err != nil {
+			return err
+		}
+		req.InputBytes = raw
+	} else if opts.multiline {
+		raw, err := svc.readInputBytes("-", vault.MaxPasswordBytes)
 		if err != nil {
 			return err
 		}
@@ -646,9 +709,21 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 				needEntryPass = true
 				confirmEntryPass = true
 			}
-			if kind == vault.KindPassword && opts.inputPath == "" {
+			if kind == vault.KindPassword && opts.inputPath == "" && opts.filePath == "" && !opts.multiline {
 				needPw = true
 			}
+		}
+		if action == "generate" {
+			if opts.replace {
+				mayNeedPAM = true
+			}
+			if opts.level == vault.LevelTPMPAMPhrase {
+				needEntryPass = true
+				confirmEntryPass = true
+			}
+		}
+		if action == "mv" || action == "cp" || action == "level" {
+			mayNeedPAM = true
 		}
 	}
 
@@ -666,7 +741,7 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		}
 		req.Passphrase = pass
 	}
-	if action == "get" {
+	if action == "get" || action == "show" || action == "mv" || action == "cp" || action == "level" || (action == "generate" && opts.replace) {
 		eResp, err := brokerCall(socketPath, brokerRequest{
 			Kind:       string(kind),
 			Action:     "entry-info",
@@ -683,6 +758,12 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 					needEntryPass = true
 					confirmEntryPass = false
 				}
+			}
+		}
+		if action == "level" {
+			if targetLvl, lErr := vault.ParseSecurityLevel(opts.target); lErr == nil && targetLvl == vault.LevelTPMPAMPhrase && !needEntryPass {
+				needEntryPass = true
+				confirmEntryPass = true
 			}
 		}
 	}
@@ -746,6 +827,17 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		svc.diagf("copied recovery backup to %s (mode 0600)", opts.backupPath)
 	}
 
+	if opts.clip {
+		clipData := resp.Stdout
+		if action == "show" && !opts.only && opts.field == "" {
+			clipData = vault.FirstLine(resp.Stdout)
+		}
+		if err := svc.copyClipboard(clipData); err != nil {
+			return err
+		}
+		svc.diagf("copied %q to clipboard (clears in %ds)", ui.SanitizeTerminalText(opts.selector), int(clipboardClearDelay.Seconds()))
+		return nil
+	}
 	if opts.outputPath != "" {
 		if err := vault.WritePrivateNewFile(opts.outputPath, resp.Stdout); err != nil {
 			return err
@@ -756,6 +848,138 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 	if len(resp.Stdout) > 0 {
 		_, err = svc.stdout.Write(resp.Stdout)
 		return err
+	}
+	return nil
+}
+
+func runBrokerEditPassword(svc *credentialService, socketPath string, opts credentialCmdOpts) error {
+	name, err := vault.NormalizePath(opts.selector)
+	if err != nil {
+		return err
+	}
+
+	infoResp, err := brokerCall(socketPath, brokerRequest{Kind: string(vault.KindPassword), Action: "vault-info"})
+	if err != nil {
+		return err
+	}
+	if !infoResp.OK {
+		return errors.New(infoResp.Error)
+	}
+	var vInfo brokerVaultInfo
+	if err := json.Unmarshal(infoResp.Stdout, &vInfo); err != nil {
+		return fmt.Errorf("invalid broker vault-info response: %w", err)
+	}
+	if !vInfo.Exists {
+		return errors.New("password vault does not exist on broker (run `secy password init` first)")
+	}
+	mode, err := vault.ParseUnlockMode(vInfo.Mode)
+	if err != nil {
+		return err
+	}
+
+	var vaultPass []byte
+	if mode.NeedsPassphrase() {
+		vaultPass, err = svc.readPassphrase(opts.passFD, false, "")
+		if err != nil {
+			return err
+		}
+		defer harden.Zero(vaultPass)
+	}
+
+	var (
+		eInfo     brokerEntryInfo
+		entryPass []byte
+		initial   []byte
+	)
+	if eResp, err := brokerCall(socketPath, brokerRequest{
+		Kind:       string(vault.KindPassword),
+		Action:     "entry-info",
+		Selector:   name,
+		Passphrase: vaultPass,
+	}); err == nil && eResp.OK {
+		_ = json.Unmarshal(eResp.Stdout, &eInfo)
+	}
+
+	if eInfo.Exists {
+		if eInfo.Level == vault.LevelTPMPAMPhrase {
+			entryPass, err = svc.readEntryPassphrase(opts.entryPassFD, false, name)
+			if err != nil {
+				return err
+			}
+			defer harden.Zero(entryPass)
+		}
+		if eInfo.Level >= vault.LevelTPMPAM && svc.useTTYAgent {
+			stopAgent := auth.StartTTYPolkitAgent()
+			defer stopAgent()
+		}
+		showResp, err := brokerCall(socketPath, brokerRequest{
+			Kind:       string(vault.KindPassword),
+			Action:     "show",
+			Selector:   name,
+			Passphrase: vaultPass,
+			EntryPass:  entryPass,
+		})
+		if err != nil {
+			return err
+		}
+		if !showResp.OK {
+			return errors.New(showResp.Error)
+		}
+		initial = showResp.Stdout
+		defer harden.Zero(initial)
+	}
+
+	edited, changed, err := svc.runEditor(initial)
+	if err != nil {
+		return err
+	}
+	defer harden.Zero(edited)
+	if !changed {
+		svc.diagf("unchanged: %q", ui.SanitizeTerminalText(name))
+		return nil
+	}
+	clean := normalizeEditorSecret(edited)
+	if len(clean) == 0 {
+		return errors.New("aborted: empty secret")
+	}
+
+	saveLevel := opts.level
+	saveLevelSet := opts.levelSet
+	if eInfo.Exists && !saveLevelSet {
+		saveLevel = eInfo.Level
+		saveLevelSet = true
+	}
+	if saveLevel == vault.LevelTPMPAMPhrase && len(entryPass) == 0 {
+		entryPass, err = svc.readEntryPassphrase(opts.entryPassFD, true, name)
+		if err != nil {
+			return err
+		}
+		defer harden.Zero(entryPass)
+	}
+
+	saveReq := brokerRequest{
+		Kind:       string(vault.KindPassword),
+		Action:     "add",
+		Selector:   name,
+		Level:      saveLevel,
+		LevelSet:   saveLevelSet,
+		Multiline:  true,
+		Replace:    eInfo.Exists,
+		Passphrase: vaultPass,
+		EntryPass:  entryPass,
+		InputBytes: clean,
+	}
+	defer saveReq.zeroSecrets()
+
+	saveResp, err := brokerCall(socketPath, saveReq)
+	if err != nil {
+		return err
+	}
+	if saveResp.Stderr != "" {
+		_, _ = io.WriteString(svc.stderr, saveResp.Stderr)
+	}
+	if !saveResp.OK {
+		return errors.New(saveResp.Error)
 	}
 	return nil
 }

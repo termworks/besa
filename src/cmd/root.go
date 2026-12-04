@@ -183,9 +183,9 @@ func formatVersion(version, commit, commitDate string) string {
 func runCLI(args []string, svc *credentialService) int {
 	if len(args) > 0 {
 		switch args[0] {
-		case "password":
+		case "password", "pw":
 			return finishCLI(svc.stderr, runCredentialCommand(svc, vault.KindPassword, args[1:]))
-		case "passkey":
+		case "passkey", "pk":
 			return finishCLI(svc.stderr, runCredentialCommand(svc, vault.KindPasskey, args[1:]))
 		case "serve":
 			return finishCLI(svc.stderr, runServeCommand(args[1:], svc))

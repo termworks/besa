@@ -10,14 +10,15 @@ _secy() {
 	cmd="${COMP_WORDS[1]:-}"
 	sub="${COMP_WORDS[2]:-}"
 
-	local top="password passkey serve tpm-selftest version help"
-	local actions="init add list get delete rekey backup restore export import"
+	local top="password pw passkey pk serve tpm-selftest version help"
+	local actions="init add insert list ls get delete rm find search grep mv move rename level rekey backup restore export import"
+	local pw_actions="$actions show edit generate gen cp copy"
 	local modes="passphrase tpm tpm+passphrase"
 	local uv="polkit fingerprint prompt"
 	local consent="pam fingerprint prompt"
 
-	local cred_opts="--vault --socket --local --unlock --level --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --json --replace --yes --all --mlock --mlock=false --help"
-	local pw_add_opts="$cred_opts --username --url --password-fd"
+	local cred_opts="--vault --socket --local --unlock --level --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --table --flat --json --replace --yes --all --mlock --mlock=false --help"
+	local pw_opts="$cred_opts --username --url --password-fd --multiline --file --full --only --field --clip --length --no-symbols"
 	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -default-level -mlock -mlock=false -auto-approve -passphrase-fd -v -secrets -secrets=false -broker -broker-socket -broker-user -no-uhid -h"
 	local opts="-vault -password-vault -unlock -rekey -uv -uv-strict -consent -uv-grace -default-level
 		-mlock -mlock=false -list -forget -auto-approve
@@ -63,17 +64,21 @@ _secy() {
 	fi
 
 	case "$cmd" in
-	password|passkey)
+	password|pw|passkey|pk)
 		if [[ "$COMP_CWORD" -eq 2 ]]; then
-			mapfile -t COMPREPLY < <(compgen -W "$actions --help" -- "$cur")
+			if [[ "$cmd" == "password" || "$cmd" == "pw" ]]; then
+				mapfile -t COMPREPLY < <(compgen -W "$pw_actions --help" -- "$cur")
+			else
+				mapfile -t COMPREPLY < <(compgen -W "$actions --help" -- "$cur")
+			fi
 			return
 		fi
 		if [[ "$sub" == "rekey" && "$cur" != -* ]]; then
 			mapfile -t COMPREPLY < <(compgen -W "$modes" -- "$cur")
 			return
 		fi
-		if [[ "$cmd" == "password" && "$sub" == "add" ]]; then
-			mapfile -t COMPREPLY < <(compgen -W "$pw_add_opts" -- "$cur")
+		if [[ "$cmd" == "password" || "$cmd" == "pw" ]]; then
+			mapfile -t COMPREPLY < <(compgen -W "$pw_opts" -- "$cur")
 		else
 			mapfile -t COMPREPLY < <(compgen -W "$cred_opts" -- "$cur")
 		fi

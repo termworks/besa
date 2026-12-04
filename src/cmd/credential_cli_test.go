@@ -211,24 +211,24 @@ func (h *testHarness) run(args ...string) (int, string, string) {
 }
 
 func TestCommandSymmetryAcrossGroups(t *testing.T) {
-	wantActions := []string{"init", "add", "list", "get", "delete", "rekey", "backup", "restore"}
+	wantActions := []string{"init", "add", "list", "get", "delete", "find", "mv", "level", "rekey", "backup", "restore"}
 	gotActions := credentialActionNames()
 	if strings.Join(gotActions, ",") != strings.Join(wantActions, ",") {
 		t.Fatalf("actions = %v, want %v", gotActions, wantActions)
 	}
-	wantAliases := []string{"export", "import"}
+	wantAliases := []string{"export", "import", "ls", "rm", "insert", "search", "grep", "move", "rename"}
 	gotAliases := credentialAliasNames()
 	if strings.Join(gotAliases, ",") != strings.Join(wantAliases, ",") {
 		t.Fatalf("aliases = %v, want %v", gotAliases, wantAliases)
 	}
 
 	h := newTestHarness(true)
-	for _, group := range []string{"password", "passkey"} {
+	for _, group := range []string{"password", "passkey", "pw", "pk"} {
 		code, stdout, stderr := h.run(group, "--help")
 		if code != 0 || stdout != "" {
 			t.Fatalf("%s --help: code=%d stdout=%q stderr=%q", group, code, stdout, stderr)
 		}
-		for _, act := range append(wantActions, wantAliases...) {
+		for _, act := range wantActions {
 			if !strings.Contains(stderr, act) {
 				t.Errorf("%s --help missing action %q", group, act)
 			}
@@ -236,6 +236,21 @@ func TestCommandSymmetryAcrossGroups(t *testing.T) {
 			if c2 != 0 || out2 != "" {
 				t.Errorf("%s %s --help: code=%d stdout=%q stderr=%q", group, act, c2, out2, err2)
 			}
+		}
+		for _, alias := range wantAliases {
+			c2, out2, err2 := h.run(group, alias, "--help")
+			if c2 != 0 || out2 != "" {
+				t.Errorf("%s %s --help: code=%d stdout=%q stderr=%q", group, alias, c2, out2, err2)
+			}
+		}
+	}
+
+	for _, pwAct := range passwordOnlyActionNames() {
+		if c, _, _ := h.run("pw", pwAct, "--help"); c != 0 {
+			t.Errorf("pw %s --help failed", pwAct)
+		}
+		if c, _, _ := h.run("pk", pwAct, "foo"); c == 0 {
+			t.Errorf("pk %s should be rejected as password-only", pwAct)
 		}
 	}
 
@@ -251,8 +266,22 @@ func TestParserRejectsInvalidAndConflictingFlags(t *testing.T) {
 		{"passkey", "unknown-action"},
 		{"password", "list", "--bogus"},
 		{"passkey", "list", "--bogus"},
-		{"password", "list", "extra-pos"},
-		{"passkey", "list", "extra-pos"},
+		{"password", "list", "prefix1", "extra-pos"},
+		{"passkey", "list", "prefix1", "extra-pos"},
+		{"password", "list", "--table", "--json"},
+		{"password", "get", "--full", "--field", "username", "foo"},
+		{"password", "get", "--clip", "--output", "out.txt", "foo"},
+		{"password", "show", "--only", "--field", "username", "foo"},
+		{"password", "add", "--multiline", "--file", "a.txt", "foo"},
+		{"password", "generate", "--length", "16", "foo", "20"},
+		{"password", "generate", "--length", "4", "foo"},
+		{"password", "mv", "only-one"},
+		{"password", "cp", "only-one"},
+		{"password", "level", "only-one"},
+		{"passkey", "show", "foo"},
+		{"passkey", "edit", "foo"},
+		{"passkey", "generate", "foo"},
+		{"passkey", "cp", "a", "b"},
 		{"password", "get", "name", "--json"},
 		{"passkey", "get", "id", "--json"},
 		{"password", "add", "--unlock", "tpm", "foo"},

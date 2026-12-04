@@ -19,26 +19,24 @@ Set per entry with `--level` on `add` / `import` (or `-default-level` on `secy s
 
 ```sh
 # Initialize vaults (defaults to --unlock tpm)
-secy password init
-secy passkey init
+secy pw init
+secy pk init
 
-# Passwords
-secy password add api/openai                         # level 0 (TPM only)
-secy password add --level=1 --username alice bank    # level 1 (TPM + PAM)
-secy password add --level=2 root/ca                  # level 2 (TPM + PAM + entry passphrase)
-secy password list
-secy password get api/openai
-secy password delete bank
+# Passwords (gopass-style paths & multi-line docs: line 1 = password, lines 2+ = key: value / notes)
+secy pw add api/openai                               # level 0 (TPM only)
+secy pw edit /work/aws/prod                          # $EDITOR in /dev/shm (RAM-only)
+secy pw gen --level=1 bank/login 24                  # level 1 (TPM + PAM)
+secy pw ls [work/]                                   # tree view (--table / --json)
+secy pw get work/aws/prod                            # line 1 only (script-safe; -c to clip, -f username)
+secy pw show work/aws/prod                           # full multi-line document
+secy pw mv work/aws archive/aws                      # move entry or folder
+secy pw level api/openai 2                           # change entry level (0, 1, or 2)
 
-# Passkeys (same actions: init, add, list, get, delete, rekey, backup, restore, export, import)
-secy passkey list
-secy passkey export --output key.json <ID>
-secy passkey import --level=1 --input key.json
-
-# Backups & rekeying
-secy password backup --output passwords.backup
-secy password restore --input passwords.backup
-secy password rekey tpm+passphrase
+# Passkeys (natural <site>/<account> tree, optional folder groups via `mv`)
+secy pk ls
+secy pk mv github.com/alice work
+secy pk export --output key.json <ID>
+secy pk import --level=1 --input key.json
 
 # Run FIDO2 authenticator + org.freedesktop.secrets daemon
 secy serve

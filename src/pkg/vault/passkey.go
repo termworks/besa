@@ -27,6 +27,7 @@ type passkeyExportEnvelope struct {
 // PasskeyMetadata is a secret-free projection used for listing.
 type PasskeyMetadata struct {
 	ID          string    `json:"id"`
+	Group       string    `json:"group,omitempty"`
 	RPID        string    `json:"rp_id"`
 	RPName      string    `json:"rp_name,omitempty"`
 	UserID      []byte    `json:"user_id"`
@@ -41,6 +42,7 @@ type PasskeyMetadata struct {
 func ToPasskeyMetadata(c StoredCredential) PasskeyMetadata {
 	return PasskeyMetadata{
 		ID:          hex.EncodeToString(c.ID),
+		Group:       c.Group,
 		RPID:        c.RPID,
 		RPName:      c.RPName,
 		UserID:      append([]byte(nil), c.UserID...),
@@ -52,6 +54,21 @@ func ToPasskeyMetadata(c StoredCredential) PasskeyMetadata {
 	}
 }
 
+// PasskeyDisplayPath returns the hierarchical display path for a passkey.
+func PasskeyDisplayPath(c StoredCredential) string {
+	account := c.UserName
+	if account == "" {
+		account = c.UserDisplay
+	}
+	if account == "" {
+		account = CredIDPrefix(c.ID)
+	}
+	if c.Group != "" {
+		return c.Group + "/" + c.RPID + "/" + account
+	}
+	return c.RPID + "/" + account
+}
+
 // ValidatePasskeyRecord validates passkey fields, level constraints, and P-256 key consistency.
 func ValidatePasskeyRecord(c StoredCredential) error {
 	if len(c.ID) == 0 {
@@ -59,6 +76,15 @@ func ValidatePasskeyRecord(c StoredCredential) error {
 	}
 	if len(c.ID) > maxCredIDBytes {
 		return fmt.Errorf("passkey credential id exceeds maximum length of %d bytes", maxCredIDBytes)
+	}
+	if c.Group != "" {
+		norm, err := NormalizePrefix(c.Group)
+		if err != nil {
+			return fmt.Errorf("invalid passkey group %q: %w", c.Group, err)
+		}
+		if norm != c.Group {
+			return fmt.Errorf("passkey group %q must be normalized as %q", c.Group, norm)
+		}
 	}
 	if err := ValidateTextField("rp_id", c.RPID, MaxNameBytes, false); err != nil {
 		return err
@@ -225,9 +251,40 @@ func isHexString(s string) bool {
 	return true
 }
 
-// MatchPasskeys selects credentials by exact hex ID, hex prefix, or RP ID.
+// UpdatePasskey mutates one matching passkey credential in place under lock.
+func (v *Vault) UpdatePasskey(id []byte, fn func(*StoredCredential) error) (StoredCredential, error) {
+	var updated StoredCredential
+	err := v.WithExclusiveTx(func() error {
+		if v.kind != KindPasskey {
+			return errors.New("not a passkey vault")
+		}
+		idx := -1
+		for i := range v.contents.Credentials {
+			if bytes.Equal(v.contents.Credentials[i].ID, id) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("passkey %s not found", CredIDPrefix(id))
+		}
+		cand := cloneCredential(v.contents.Credentials[idx])
+		if err := fn(&cand); err != nil {
+			return err
+		}
+		if err := ValidatePasskeyRecord(cand); err != nil {
+			return err
+		}
+		v.contents.Credentials[idx] = cand
+		updated = cloneCredential(cand)
+		return v.saveLocked()
+	})
+	return updated, err
+}
+
+// MatchPasskeys selects credentials by hex ID, hex prefix, RP ID, or hierarchical path.
 func MatchPasskeys(creds []StoredCredential, selector string) []StoredCredential {
-	needle := strings.ToLower(strings.TrimSpace(selector))
+	needle := strings.ToLower(strings.Trim(strings.TrimSpace(selector), "/"))
 	if needle == "" {
 		return nil
 	}
@@ -244,9 +301,24 @@ func MatchPasskeys(creds []StoredCredential, selector string) []StoredCredential
 	var out []StoredCredential
 	for _, c := range creds {
 		idHex := hex.EncodeToString(c.ID)
-		if strings.ToLower(c.RPID) == needle || (hexSel && strings.HasPrefix(idHex, needle)) {
+		dispPath := strings.ToLower(PasskeyDisplayPath(c))
+		rpAccount := strings.ToLower(c.RPID + "/" + passkeyAccountLabel(c))
+		if strings.ToLower(c.RPID) == needle ||
+			dispPath == needle ||
+			rpAccount == needle ||
+			(hexSel && strings.HasPrefix(idHex, needle)) {
 			out = append(out, cloneCredential(c))
 		}
 	}
 	return out
+}
+
+func passkeyAccountLabel(c StoredCredential) string {
+	if c.UserName != "" {
+		return c.UserName
+	}
+	if c.UserDisplay != "" {
+		return c.UserDisplay
+	}
+	return CredIDPrefix(c.ID)
 }
