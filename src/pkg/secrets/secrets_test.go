@@ -229,3 +229,41 @@ func TestSecretServiceCRUDLevelsAndCLISync(t *testing.T) {
 		t.Fatalf("closeSession: %v", derr)
 	}
 }
+
+func TestSecretServiceGopassMultilineSync(t *testing.T) {
+	pwPath := filepath.Join(t.TempDir(), "vault.pkv.password")
+	v, err := vault.CreateTyped(pwPath, vault.KindPassword, vault.ModePassphrase, []byte("vault-pass-123"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	rec := vault.PasswordRecord{
+		Name:     "work/aws/prod",
+		Password: []byte("aws-secret-line1\nusername: ops\nurl: https://aws.example.com"),
+		Level:    vault.LevelTPMOnly,
+	}
+	vault.SyncMetadataFromBody(&rec)
+	if err := v.AddPassword(rec, false); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newTestServer(Config{Vault: v})
+	svc := &serviceObj{srv: srv}
+	_, sessPath, derr := svc.OpenSession("plain", dbus.MakeVariant(""), ":1.20")
+	if derr != nil {
+		t.Fatalf("OpenSession: %v", derr)
+	}
+
+	unlocked, _, derr := svc.SearchItems(map[string]string{"username": "ops"})
+	if derr != nil || len(unlocked) != 1 {
+		t.Fatalf("SearchItems by synced username = (%v, %v)", unlocked, derr)
+	}
+	sec, derr := srv.getItemSecret(unlocked[0], sessPath, ":1.20")
+	if derr != nil {
+		t.Fatalf("getItemSecret: %v", derr)
+	}
+	if string(sec.Value) != "aws-secret-line1" {
+		t.Fatalf("expected line-1 secret %q, got %q", "aws-secret-line1", string(sec.Value))
+	}
+}

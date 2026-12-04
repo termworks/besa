@@ -1,0 +1,230 @@
+package vault
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math/big"
+	"strings"
+)
+
+const (
+	pwLower   = "abcdefghijklmnopqrstuvwxyz"
+	pwUpper   = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	pwDigits  = "0123456789"
+	pwSymbols = "!@#$%^&*()-_=+[]{}"
+)
+
+// NormalizePath strips leading/trailing slashes and validates hierarchical path segments.
+func NormalizePath(raw string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", errors.New("path must not be empty")
+	}
+	if err := ValidateTextField("path", trimmed, MaxNameBytes, false); err != nil {
+		return "", err
+	}
+	parts := strings.Split(trimmed, "/")
+	for _, seg := range parts {
+		if seg == "" {
+			return "", fmt.Errorf("path %q must not contain empty segments", raw)
+		}
+		if seg == "." || seg == ".." {
+			return "", fmt.Errorf("path %q must not contain %q segments", raw, seg)
+		}
+	}
+	return trimmed, nil
+}
+
+// NormalizePrefix normalizes an optional path prefix or group folder (empty or "/" returns "").
+func NormalizePrefix(raw string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	return NormalizePath(trimmed)
+}
+
+// PathMatchesPrefix reports whether name equals prefix or lives under prefix/.
+func PathMatchesPrefix(name, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	return name == prefix || strings.HasPrefix(name, prefix+"/")
+}
+
+// FirstLine returns the first line of body without trailing CR or LF.
+func FirstLine(body []byte) []byte {
+	idx := bytes.IndexByte(body, '\n')
+	line := body
+	if idx >= 0 {
+		line = body[:idx]
+	}
+	return bytes.TrimSuffix(line, []byte{'\r'})
+}
+
+// ReplaceFirstLine replaces the first line of body while preserving subsequent lines verbatim.
+func ReplaceFirstLine(body, newFirst []byte) []byte {
+	idx := bytes.IndexByte(body, '\n')
+	if idx < 0 {
+		return append([]byte(nil), newFirst...)
+	}
+	rest := body[idx:]
+	out := make([]byte, 0, len(newFirst)+len(rest))
+	out = append(out, newFirst...)
+	out = append(out, rest...)
+	return out
+}
+
+func isDocumentHeaderKey(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseDocumentFields parses key: value metadata lines from lines 2+ of a secret body.
+func ParseDocumentFields(body []byte) map[string]string {
+	idx := bytes.IndexByte(body, '\n')
+	if idx < 0 || idx+1 >= len(body) {
+		return nil
+	}
+	rest := string(body[idx+1:])
+	fields := map[string]string{}
+	for _, rawLine := range strings.Split(rest, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		if colon+1 < len(line) && line[colon+1] != ' ' && line[colon+1] != '\t' {
+			continue
+		}
+		key := strings.TrimSpace(line[:colon])
+		if !isDocumentHeaderKey(key) {
+			continue
+		}
+		lk := strings.ToLower(key)
+		if _, exists := fields[lk]; !exists {
+			fields[lk] = strings.TrimSpace(line[colon+1:])
+		}
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	return fields
+}
+
+// ExtractDocumentField looks up a case-insensitive key: value field from lines 2+ of body.
+func ExtractDocumentField(body []byte, key string) (string, bool) {
+	fields := ParseDocumentFields(body)
+	if len(fields) == 0 {
+		return "", false
+	}
+	v, ok := fields[strings.ToLower(strings.TrimSpace(key))]
+	return v, ok
+}
+
+// SyncMetadataFromBody copies username and url fields from lines 2+ into PasswordRecord metadata.
+func SyncMetadataFromBody(rec *PasswordRecord) {
+	if rec == nil || len(rec.Password) == 0 {
+		return
+	}
+	fields := ParseDocumentFields(rec.Password)
+	if len(fields) == 0 {
+		return
+	}
+	if u, ok := fields["username"]; ok && u != "" {
+		rec.Username = u
+	} else if u, ok := fields["user"]; ok && u != "" {
+		rec.Username = u
+	} else if u, ok := fields["login"]; ok && u != "" {
+		rec.Username = u
+	}
+	if u, ok := fields["url"]; ok && u != "" {
+		rec.URL = u
+	}
+}
+
+// RenderRecordDocument returns the full secret body plus any struct username/url absent from lines 2+.
+func RenderRecordDocument(rec PasswordRecord) []byte {
+	var buf bytes.Buffer
+	buf.Write(rec.Password)
+	fields := ParseDocumentFields(rec.Password)
+	needNewline := len(rec.Password) > 0 && rec.Password[len(rec.Password)-1] != '\n'
+	appendField := func(k, v string) {
+		if v == "" {
+			return
+		}
+		if fields != nil {
+			if _, ok := fields[k]; ok {
+				return
+			}
+		}
+		if needNewline {
+			buf.WriteByte('\n')
+			needNewline = false
+		}
+		buf.WriteString(k)
+		buf.WriteString(": ")
+		buf.WriteString(v)
+		buf.WriteByte('\n')
+	}
+	appendField("username", rec.Username)
+	appendField("url", rec.URL)
+	return buf.Bytes()
+}
+
+// GeneratePassword generates a cryptographically random password of length in [8, 256].
+func GeneratePassword(length int, symbols bool) ([]byte, error) {
+	if length < 8 || length > 256 {
+		return nil, fmt.Errorf("password length %d out of range (want 8..256)", length)
+	}
+	classes := []string{pwLower, pwUpper, pwDigits}
+	if symbols {
+		classes = append(classes, pwSymbols)
+	}
+	pool := strings.Join(classes, "")
+
+	out := make([]byte, 0, length)
+	for _, cls := range classes {
+		c, err := randChar(cls)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	for len(out) < length {
+		c, err := randChar(pool)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	for i := len(out) - 1; i > 0; i-- {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return nil, err
+		}
+		j := int(n.Int64())
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+func randChar(alphabet string) (byte, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+	if err != nil {
+		return 0, err
+	}
+	return alphabet[n.Int64()], nil
+}

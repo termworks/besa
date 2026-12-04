@@ -12,10 +12,11 @@ import (
 )
 
 type credentialActionSpec struct {
-	Name    string
-	Summary string
-	Usage   string
-	Notes   string
+	Name         string
+	Summary      string
+	Usage        string
+	Notes        string
+	PasswordOnly bool
 }
 
 var credentialActions = []credentialActionSpec{
@@ -27,27 +28,45 @@ var credentialActions = []credentialActionSpec{
 	},
 	{
 		Name:    "add",
-		Summary: "store or import a credential record",
+		Summary: "store or import a credential record (aliases: insert, import)",
 		Usage:   "secy %s add [OPTIONS] [NAME]",
-		Notes:   "Passwords accept interactive hidden entry (`add NAME`) or `--input FILE` (`-` for stdin). Passkeys require `--input FILE` and import the complete record including private key. Import is not website registration. Use `--replace` to overwrite an existing record (replaces full metadata).",
+		Notes:   "Passwords accept hidden entry (`add path/to/secret`), `--multiline` (stdin), `--file FILE`, or `--input FILE` (JSON). Passkeys require `--input FILE` and import the complete record including private key. Use `--replace` to overwrite an existing record.",
 	},
 	{
 		Name:    "list",
-		Summary: "list non-secret metadata",
-		Usage:   "secy %s list [--vault PATH] [--json] [--passphrase-fd N] [--mlock=false]",
-		Notes:   "Never outputs passwords or private keys. `--json` prints `[]` for an empty vault.",
+		Summary: "list non-secret metadata as a tree or table (alias: ls)",
+		Usage:   "secy %s list [--vault PATH] [--table|--json] [--passphrase-fd N] [--mlock=false] [PREFIX]",
+		Notes:   "Renders a gopass-style hierarchy tree by default. Pass `--table` for aligned columns or `--json` for machine output (prints `[]` when empty). Never outputs secrets.",
 	},
 	{
 		Name:    "get",
-		Summary: "retrieve or export a secret record",
-		Usage:   "secy %s get [--vault PATH] [--json] [--output FILE] [--passphrase-fd N] [--entry-passphrase-fd N] [--mlock=false] SELECTOR",
-		Notes:   "Exports secret material (raw password bytes or full JSON record including passkey private key). Requires an unambiguous single match. `--output` creates a mode-0600 file and refuses overwrites.",
+		Summary: "retrieve or export a secret record (alias: export)",
+		Usage:   "secy %s get [--vault PATH] [--full|--field KEY|--json] [--clip] [--output FILE] [--passphrase-fd N] [--entry-passphrase-fd N] SELECTOR",
+		Notes:   "For passwords, prints line 1 (exact bytes, no newline) by default; use `--full` for the entire multi-line body, `--field KEY` for a `key: value` header, `--clip` to copy to clipboard, or `--json` to export JSON. For passkeys, exports the complete record including private key.",
 	},
 	{
 		Name:    "delete",
-		Summary: "delete selected records",
+		Summary: "delete selected records (alias: rm)",
 		Usage:   "secy %s delete [--vault PATH] [--all] [--yes] [--passphrase-fd N] [--mlock=false] SELECTOR",
-		Notes:   "Shows affected records before deleting. Multiple matches require `--all`. Requires typed confirmation unless `--yes` is set (never skips PAM authentication on level 1/2 entries).",
+		Notes:   "Shows affected records before deleting. Deleting a folder prefix or multiple matches requires `--all`. Requires typed confirmation unless `--yes` is set (never skips PAM authentication on level 1/2 entries).",
+	},
+	{
+		Name:    "find",
+		Summary: "search entries by path or metadata (aliases: search, grep)",
+		Usage:   "secy %s find [--vault PATH] [--json] [--passphrase-fd N] QUERY",
+		Notes:   "Case-insensitive substring search over non-secret metadata (paths, usernames, URLs, sites, accounts, groups).",
+	},
+	{
+		Name:    "mv",
+		Summary: "move or rename an entry, folder, or passkey group (aliases: move, rename)",
+		Usage:   "secy %s mv [--vault PATH] [--replace] [--passphrase-fd N] [--entry-passphrase-fd N] SRC DST",
+		Notes:   "For passwords, renames an entry (trailing `/` moves into folder) or moves a whole folder prefix. For passkeys, moves a passkey into a display group folder (use `-` or `/` to clear the group).",
+	},
+	{
+		Name:    "level",
+		Summary: "change an entry's security level (0, 1, or 2)",
+		Usage:   "secy %s level [--vault PATH] [--passphrase-fd N] [--entry-passphrase-fd N] SELECTOR 0|1|2",
+		Notes:   "Transitions an existing entry between level 0 (TPM only), level 1 (TPM+PAM), and level 2 (TPM+PAM+entry passphrase). Enforces PAM auth when moving to or from level 1/2.",
 	},
 	{
 		Name:    "rekey",
@@ -69,9 +88,49 @@ var credentialActions = []credentialActionSpec{
 	},
 }
 
+var passwordOnlyActions = []credentialActionSpec{
+	{
+		Name:         "show",
+		Summary:      "print a full multi-line password entry",
+		Usage:        "secy %s show [--only|--field KEY] [--clip] [--output FILE] [--entry-passphrase-fd N] PATH",
+		Notes:        "Prints the full gopass-style secret document (line 1 password plus lines 2+ metadata/notes). Pass `--only` (`-o`) for line 1 only or `--clip` (`-c`) to copy line 1 to clipboard.",
+		PasswordOnly: true,
+	},
+	{
+		Name:         "edit",
+		Summary:      "edit a password entry in $EDITOR (RAM-only temp file)",
+		Usage:        "secy %s edit [--level 0|1|2] [--entry-passphrase-fd N] PATH",
+		Notes:        "Decrypts into a mode-0600 file under /dev/shm, launches $VISUAL/$EDITOR, syncs `username:`/`url:` headers from lines 2+, re-encrypts into the vault, and zeroes the temp file.",
+		PasswordOnly: true,
+	},
+	{
+		Name:         "generate",
+		Summary:      "generate a random password and store it (alias: gen)",
+		Usage:        "secy %s generate [--length N] [--no-symbols] [--replace] [--clip] [--level 0|1|2] PATH [LEN]",
+		Notes:        "Generates a CSPRNG password (default 24 chars) and stores it at PATH. With `--replace`, preserves lines 2+ of an existing multi-line entry.",
+		PasswordOnly: true,
+	},
+	{
+		Name:         "cp",
+		Summary:      "copy a password entry to a new path (alias: copy)",
+		Usage:        "secy %s cp [--replace] [--entry-passphrase-fd N] SRC DST",
+		Notes:        "Copies a password entry to DST (trailing `/` copies into folder). Enforces PAM auth on level 1/2 and re-seals level-2 entries for DST.",
+		PasswordOnly: true,
+	},
+}
+
 var credentialAliases = map[string]string{
 	"export": "get",
 	"import": "add",
+	"ls":     "list",
+	"rm":     "delete",
+	"insert": "add",
+	"search": "find",
+	"grep":   "find",
+	"move":   "mv",
+	"rename": "mv",
+	"gen":    "generate",
+	"copy":   "cp",
 }
 
 func credentialActionNames() []string {
@@ -82,11 +141,19 @@ func credentialActionNames() []string {
 	return out
 }
 
-func credentialAliasNames() []string {
-	return []string{"export", "import"}
+func passwordOnlyActionNames() []string {
+	out := make([]string, len(passwordOnlyActions))
+	for i, a := range passwordOnlyActions {
+		out[i] = a.Name
+	}
+	return out
 }
 
-func findCredentialAction(name string) (*credentialActionSpec, string, bool) {
+func credentialAliasNames() []string {
+	return []string{"export", "import", "ls", "rm", "insert", "search", "grep", "move", "rename"}
+}
+
+func findCredentialAction(kind vault.Kind, name string) (*credentialActionSpec, string, bool) {
 	canonical := name
 	aliasUsed := ""
 	if target, ok := credentialAliases[name]; ok {
@@ -96,6 +163,14 @@ func findCredentialAction(name string) (*credentialActionSpec, string, bool) {
 	for i := range credentialActions {
 		if credentialActions[i].Name == canonical {
 			return &credentialActions[i], aliasUsed, true
+		}
+	}
+	for i := range passwordOnlyActions {
+		if passwordOnlyActions[i].Name == canonical {
+			if kind != vault.KindPassword {
+				return &passwordOnlyActions[i], aliasUsed, false
+			}
+			return &passwordOnlyActions[i], aliasUsed, true
 		}
 	}
 	return nil, "", false
@@ -114,16 +189,26 @@ type credentialCmdOpts struct {
 	entryPassFD int
 	passwordFD  int
 	inputPath   string
+	filePath    string
 	outputPath  string
 	backupPath  string
 	username    string
 	url         string
+	field       string
 	jsonOut     bool
+	table       bool
+	full        bool
+	only        bool
+	clip        bool
+	multiline   bool
+	noSymbols   bool
+	genLength   int
 	replace     bool
 	yes         bool
 	all         bool
 	mlock       bool
 	selector    string
+	target      string
 }
 
 func resolveBrokerSocketForCmd(svc *credentialService, opts credentialCmdOpts) string {
@@ -153,8 +238,11 @@ func runCredentialCommand(svc *credentialService, kind vault.Kind, args []string
 	}
 
 	actionArg := args[0]
-	spec, aliasUsed, ok := findCredentialAction(actionArg)
+	spec, aliasUsed, ok := findCredentialAction(kind, actionArg)
 	if !ok {
+		if spec != nil && spec.PasswordOnly {
+			return fmt.Errorf("action %q is only valid for `secy password`, not `secy passkey`", actionArg)
+		}
 		return fmt.Errorf("unknown %s action %q (run `secy %s --help`)", kind, actionArg, kind)
 	}
 
@@ -187,6 +275,20 @@ func runCredentialCommand(svc *credentialService, kind vault.Kind, args []string
 		return svc.listRecords(kind, opts)
 	case "get":
 		return svc.getRecord(kind, opts)
+	case "show":
+		return svc.showPassword(opts)
+	case "edit":
+		return svc.editPassword(opts)
+	case "generate":
+		return svc.generatePassword(opts)
+	case "cp":
+		return svc.copyPassword(opts)
+	case "mv":
+		return svc.moveRecords(kind, opts)
+	case "find":
+		return svc.findRecords(kind, opts)
+	case "level":
+		return svc.setRecordLevel(kind, opts)
 	case "delete":
 		return svc.deleteRecords(kind, opts)
 	case "rekey":
@@ -213,6 +315,7 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		newPassFD:   -1,
 		entryPassFD: -1,
 		passwordFD:  -1,
+		genLength:   24,
 		mlock:       true,
 	}
 	if aliasUsed == "export" {
@@ -227,9 +330,18 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		usernameSet   bool
 		urlSet        bool
 		inputSet      bool
+		fileSet       bool
 		outputSet     bool
 		backupSet     bool
 		jsonSet       bool
+		tableSet      bool
+		fullSet       bool
+		onlySet       bool
+		fieldSet      bool
+		clipSet       bool
+		multilineSet  bool
+		lengthSet     bool
+		noSymbolsSet  bool
 		replaceSet    bool
 		yesSet        bool
 		allSet        bool
@@ -375,6 +487,13 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 			}
 			opts.inputPath = v
 			inputSet = true
+		case "file":
+			v, err := nextVal("--file", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.filePath = v
+			fileSet = true
 		case "output":
 			v, err := nextVal("--output", &i, inline, hasInline)
 			if err != nil {
@@ -403,6 +522,31 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 			}
 			opts.url = v
 			urlSet = true
+		case "field", "f":
+			v, err := nextVal("--field", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.field = v
+			fieldSet = true
+		case "length", "l":
+			v, err := nextVal("--length", &i, inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 8 || n > 256 {
+				return opts, fmt.Errorf("invalid --length %q (want 8..256)", v)
+			}
+			opts.genLength = n
+			lengthSet = true
+		case "no-symbols":
+			b, err := parseBoolVal("--no-symbols", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.noSymbols = b
+			noSymbolsSet = true
 		case "json":
 			b, err := parseBoolVal("--json", inline, hasInline)
 			if err != nil {
@@ -410,6 +554,41 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 			}
 			opts.jsonOut = b
 			jsonSet = true
+		case "table", "flat":
+			b, err := parseBoolVal("--table", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.table = b
+			tableSet = true
+		case "full":
+			b, err := parseBoolVal("--full", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.full = b
+			fullSet = true
+		case "only", "o":
+			b, err := parseBoolVal("--only", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.only = b
+			onlySet = true
+		case "clip", "c":
+			b, err := parseBoolVal("--clip", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.clip = b
+			clipSet = true
+		case "multiline", "m":
+			b, err := parseBoolVal("--multiline", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.multiline = b
+			multilineSet = true
 		case "replace":
 			b, err := parseBoolVal("--replace", inline, hasInline)
 			if err != nil {
@@ -451,32 +630,77 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 	if unlockSet && action != "init" {
 		return opts, errors.New("--unlock is only valid with `init` (use `rekey` on existing vaults)")
 	}
-	if opts.levelSet && action != "add" {
-		return opts, errors.New("--level is only valid with `add` / `import`")
+	if opts.levelSet && action != "add" && action != "generate" && action != "edit" {
+		return opts, errors.New("--level is only valid with `add`/`import`, `generate`, and `edit`")
 	}
 	if newPassSet && action != "rekey" {
 		return opts, errors.New("--new-passphrase-fd is only valid with `rekey`")
 	}
-	if entryPassSet && action != "add" && action != "get" {
-		return opts, errors.New("--entry-passphrase-fd is only valid with `add`/`import` and `get`/`export`")
+	if entryPassSet && action != "add" && action != "get" && action != "show" && action != "edit" && action != "generate" && action != "mv" && action != "cp" && action != "level" {
+		return opts, errors.New("--entry-passphrase-fd is not valid with this action")
 	}
-	if (usernameSet || urlSet || passwordFDSet) && (kind != vault.KindPassword || action != "add") {
-		return opts, errors.New("--username, --url, and --password-fd are only valid with `secy password add`")
+	if passwordFDSet && (kind != vault.KindPassword || action != "add") {
+		return opts, errors.New("--password-fd is only valid with `secy password add`")
+	}
+	if (usernameSet || urlSet) && (kind != vault.KindPassword || (action != "add" && action != "generate")) {
+		return opts, errors.New("--username and --url are only valid with `secy password add` and `generate`")
+	}
+	if (fileSet || multilineSet) && (kind != vault.KindPassword || action != "add") {
+		return opts, errors.New("--file and --multiline are only valid with `secy password add`")
+	}
+	if fileSet && multilineSet {
+		return opts, errors.New("--file and --multiline cannot be combined")
+	}
+	if (fileSet || multilineSet) && (inputSet || passwordFDSet) {
+		return opts, errors.New("--file/--multiline cannot be combined with --input or --password-fd")
 	}
 	if inputSet && action != "add" && action != "restore" {
 		return opts, fmt.Errorf("--input is not valid with `%s`", action)
 	}
-	if outputSet && action != "get" && action != "backup" {
+	if outputSet && action != "get" && action != "show" && action != "backup" {
 		return opts, fmt.Errorf("--output is not valid with `%s`", action)
 	}
 	if backupSet && action != "rekey" && action != "restore" {
-		return opts, fmt.Errorf("--backup is only valid with `rekey` and `restore`")
+		return opts, errors.New("--backup is only valid with `rekey` and `restore`")
 	}
-	if jsonSet && action != "list" && action != "get" {
-		return opts, fmt.Errorf("--json is only valid with `list` and `get`")
+	if jsonSet && action != "list" && action != "get" && action != "find" {
+		return opts, errors.New("--json is only valid with `list`, `get`, and `find`")
 	}
-	if replaceSet && action != "add" && action != "restore" {
-		return opts, fmt.Errorf("--replace is only valid with `add` and `restore`")
+	if tableSet && action != "list" {
+		return opts, errors.New("--table/--flat is only valid with `list`")
+	}
+	if tableSet && opts.jsonOut {
+		return opts, errors.New("--table and --json cannot be combined")
+	}
+	if fullSet && (kind != vault.KindPassword || action != "get") {
+		return opts, errors.New("--full is only valid with `secy password get`")
+	}
+	if fullSet && (opts.jsonOut || fieldSet) {
+		return opts, errors.New("--full cannot be combined with --json or --field")
+	}
+	if onlySet && action != "show" {
+		return opts, errors.New("--only is only valid with `secy password show`")
+	}
+	if onlySet && fieldSet {
+		return opts, errors.New("--only cannot be combined with --field")
+	}
+	if fieldSet && (kind != vault.KindPassword || (action != "get" && action != "show")) {
+		return opts, errors.New("--field is only valid with `secy password get` and `show`")
+	}
+	if fieldSet && opts.jsonOut {
+		return opts, errors.New("--field cannot be combined with --json")
+	}
+	if clipSet && (kind != vault.KindPassword || (action != "get" && action != "show" && action != "generate")) {
+		return opts, errors.New("--clip is only valid with `secy password get`, `show`, and `generate`")
+	}
+	if clipSet && outputSet {
+		return opts, errors.New("--clip cannot be combined with --output")
+	}
+	if (lengthSet || noSymbolsSet) && action != "generate" {
+		return opts, errors.New("--length and --no-symbols are only valid with `secy password generate`")
+	}
+	if replaceSet && action != "add" && action != "restore" && action != "generate" && action != "mv" && action != "cp" {
+		return opts, fmt.Errorf("--replace is not valid with `%s`", action)
 	}
 	if (yesSet || allSet) && action != "delete" {
 		return opts, errors.New("--yes and --all are only valid with `delete`")
@@ -494,14 +718,21 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 	if opts.entryPassFD >= 0 && opts.passwordFD >= 0 && opts.entryPassFD == opts.passwordFD {
 		return opts, errors.New("--entry-passphrase-fd and --password-fd must not use the same file descriptor")
 	}
-	if opts.inputPath == "-" && (opts.passFD == 0 || opts.passwordFD == 0 || opts.entryPassFD == 0) {
-		return opts, errors.New("--input - cannot share stdin (fd 0) with a secret file descriptor")
+	if (opts.inputPath == "-" || opts.filePath == "-" || opts.multiline) && (opts.passFD == 0 || opts.passwordFD == 0 || opts.entryPassFD == 0) {
+		return opts, errors.New("stdin input cannot share fd 0 with a secret file descriptor")
 	}
 
 	switch action {
-	case "init", "list":
+	case "init":
 		if len(positionals) > 0 {
-			return opts, fmt.Errorf("unexpected positional argument %q for `%s`", positionals[0], action)
+			return opts, fmt.Errorf("unexpected positional argument %q for `init`", positionals[0])
+		}
+	case "list":
+		if len(positionals) > 1 {
+			return opts, fmt.Errorf("unexpected positional argument %q for `list`", positionals[1])
+		}
+		if len(positionals) == 1 {
+			opts.selector = positionals[0]
 		}
 	case "add":
 		if aliasUsed == "import" && !inputSet {
@@ -524,21 +755,43 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 				}
 			} else {
 				if len(positionals) != 1 {
-					return opts, errors.New("`secy password add` requires a password NAME (or --input FILE)")
+					return opts, errors.New("`secy password add` requires a password PATH (or --input FILE)")
 				}
 				opts.selector = positionals[0]
 			}
 		}
-	case "get":
+	case "get", "show", "edit", "delete", "find":
 		if len(positionals) != 1 {
-			return opts, fmt.Errorf("`secy %s %s` requires exactly one selector", kind, action)
+			return opts, fmt.Errorf("`secy %s %s` requires exactly one argument", kind, action)
 		}
 		opts.selector = positionals[0]
-	case "delete":
-		if len(positionals) != 1 {
-			return opts, fmt.Errorf("`secy %s delete` requires exactly one selector", kind)
+	case "generate":
+		if len(positionals) < 1 || len(positionals) > 2 {
+			return opts, errors.New("`secy password generate` requires PATH [LENGTH]")
 		}
 		opts.selector = positionals[0]
+		if len(positionals) == 2 {
+			if lengthSet {
+				return opts, errors.New("specify password length with either --length or a positional LENGTH, not both")
+			}
+			n, err := strconv.Atoi(positionals[1])
+			if err != nil || n < 8 || n > 256 {
+				return opts, fmt.Errorf("invalid length %q (want 8..256)", positionals[1])
+			}
+			opts.genLength = n
+		}
+	case "mv", "cp":
+		if len(positionals) != 2 {
+			return opts, fmt.Errorf("`secy %s %s` requires SRC and DST", kind, action)
+		}
+		opts.selector = positionals[0]
+		opts.target = positionals[1]
+	case "level":
+		if len(positionals) != 2 {
+			return opts, fmt.Errorf("`secy %s level` requires SELECTOR and LEVEL (0, 1, or 2)", kind)
+		}
+		opts.selector = positionals[0]
+		opts.target = positionals[1]
 	case "rekey":
 		if len(positionals) != 1 {
 			return opts, fmt.Errorf("`secy %s rekey` requires target unlock mode (passphrase, tpm, or tpm+passphrase)", kind)
@@ -570,28 +823,31 @@ func printRootHelp(w io.Writer) {
 	fmt.Fprintln(w, "secy - software FIDO2 authenticator and encrypted credential manager for Linux")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "USAGE")
-	fmt.Fprintln(w, "  secy password <action> [OPTIONS] [ARGS]")
-	fmt.Fprintln(w, "  secy passkey  <action> [OPTIONS] [ARGS]")
-	fmt.Fprintln(w, "  secy serve    [DAEMON FLAGS]")
+	fmt.Fprintln(w, "  secy password|pw <action> [OPTIONS] [ARGS]")
+	fmt.Fprintln(w, "  secy passkey|pk  <action> [OPTIONS] [ARGS]")
+	fmt.Fprintln(w, "  secy serve       [DAEMON FLAGS]")
 	fmt.Fprintln(w, "  secy tpm-selftest")
 	fmt.Fprintln(w, "  secy version")
 	fmt.Fprintln(w, "  secy help")
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "SHARED CREDENTIAL ACTIONS (identical for `password` and `passkey`)")
+	fmt.Fprintln(w, "SHARED CREDENTIAL ACTIONS (identical for `password`/`pw` and `passkey`/`pk`)")
 	for _, a := range credentialActions {
 		fmt.Fprintf(w, "  %-10s %s\n", a.Name, a.Summary)
 	}
-	fmt.Fprintln(w, "  export     alias for `get --json`")
-	fmt.Fprintln(w, "  import     alias for `add --input FILE`")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "PASSWORD ACTIONS (gopass-style)")
+	for _, a := range passwordOnlyActions {
+		fmt.Fprintf(w, "  %-10s %s\n", a.Name, a.Summary)
+	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "DEFAULT VAULTS")
 	fmt.Fprintf(w, "  passkey:   %s\n", vault.DefaultPathFor(vault.KindPasskey))
 	fmt.Fprintf(w, "  password:  %s\n", vault.DefaultPathFor(vault.KindPassword))
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "AUTHENTICATION LEVELS (per-entry, set via --level on add/import)")
-	fmt.Fprintln(w, "  --level=0  TPM only (default; no interactive prompt, ideal for API keys)")
-	fmt.Fprintln(w, "  --level=1  TPM + PAM/Polkit (gaze, fingerprint, or login password)")
-	fmt.Fprintln(w, "  --level=2  TPM + PAM/Polkit + per-entry passphrase")
+	fmt.Fprintln(w, "AUTHENTICATION LEVELS (per-entry, set via --level or `level`)")
+	fmt.Fprintln(w, "  0  TPM only (default; no interactive prompt, ideal for API keys)")
+	fmt.Fprintln(w, "  1  TPM + PAM/Polkit (gaze, fingerprint, or login password)")
+	fmt.Fprintln(w, "  2  TPM + PAM/Polkit + per-entry passphrase")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Options must precede positional arguments. Stdout carries payload only.")
 	fmt.Fprintln(w)
@@ -605,6 +861,11 @@ func printGroupHelp(w io.Writer, kind vault.Kind) {
 	for _, a := range credentialActions {
 		fmt.Fprintf(w, "  %-10s %s\n", a.Name, a.Summary)
 	}
+	if kind == vault.KindPassword {
+		for _, a := range passwordOnlyActions {
+			fmt.Fprintf(w, "  %-10s %s\n", a.Name, a.Summary)
+		}
+	}
 	fmt.Fprintln(w, "  export     alias for `get --json`")
 	fmt.Fprintln(w, "  import     alias for `add --input FILE`")
 	fmt.Fprintln(w)
@@ -614,24 +875,33 @@ func printGroupHelp(w io.Writer, kind vault.Kind) {
 	fmt.Fprintln(w, "  --socket PATH             talk to secy serve broker socket (default auto-detect /run/secy/secy.sock)")
 	fmt.Fprintln(w, "  --local                   force direct local vault access instead of broker")
 	fmt.Fprintln(w, "  --unlock MODE             creation mode for `init`: tpm (default), passphrase, tpm+passphrase")
-	fmt.Fprintln(w, "  --level 0|1|2             entry security level on `add`/`import` (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)")
+	fmt.Fprintln(w, "  --level 0|1|2             entry security level on `add`/`generate`/`edit` (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)")
 	fmt.Fprintln(w, "  --passphrase-fd N         read current vault or backup passphrase from fd N")
 	fmt.Fprintln(w, "  --new-passphrase-fd N     read new passphrase for `rekey` from fd N")
 	fmt.Fprintln(w, "  --entry-passphrase-fd N   read level-2 per-entry passphrase from fd N")
 	fmt.Fprintln(w, "  --input FILE              input JSON record (`-` for stdin) or backup file")
 	fmt.Fprintln(w, "  --output FILE             destination file (created mode 0600, no overwrite)")
 	fmt.Fprintln(w, "  --backup PATH             explicit destination for automatic pre-rekey/replace backup")
-	fmt.Fprintln(w, "  --json                    JSON output (`list` excludes secrets; `get` exports full record)")
-	fmt.Fprintln(w, "  --replace                 overwrite an existing record (`add`) or destination (`restore`)")
+	fmt.Fprintln(w, "  --table, --flat           aligned column table output for `list` instead of tree")
+	fmt.Fprintln(w, "  --json                    JSON output (`list`/`find` exclude secrets; `get` exports full record)")
+	fmt.Fprintln(w, "  --replace                 overwrite an existing record (`add`/`generate`/`mv`/`cp`) or destination (`restore`)")
 	fmt.Fprintln(w, "  --yes                     skip typed destructive confirmation (never skips PAM auth)")
-	fmt.Fprintln(w, "  --all                     allow `delete` selector to affect multiple records")
+	fmt.Fprintln(w, "  --all                     allow `delete` selector or folder prefix to affect multiple records")
 	fmt.Fprintln(w, "  --mlock=false             disable mlockall process hardening")
 	if kind == vault.KindPassword {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "PASSWORD-SPECIFIC OPTIONS (`add` without `--input`)")
-		fmt.Fprintln(w, "  --username STR            optional account username")
-		fmt.Fprintln(w, "  --url STR                 optional site URL")
-		fmt.Fprintln(w, "  --password-fd N           read password bytes from fd N instead of hidden prompt")
+		fmt.Fprintln(w, "PASSWORD-SPECIFIC OPTIONS")
+		fmt.Fprintln(w, "  --username STR            optional account username (`add`/`generate`)")
+		fmt.Fprintln(w, "  --url STR                 optional site URL (`add`/`generate`)")
+		fmt.Fprintln(w, "  --password-fd N           read password bytes from fd N (`add`)")
+		fmt.Fprintln(w, "  -m, --multiline           read multi-line document from stdin (`add`)")
+		fmt.Fprintln(w, "  --file FILE               store raw file bytes verbatim (`add`, `-` for stdin)")
+		fmt.Fprintln(w, "  --full                    print full multi-line document (`get`)")
+		fmt.Fprintln(w, "  -o, --only                print line 1 only (`show`)")
+		fmt.Fprintln(w, "  -f, --field KEY           print one `key: value` field from lines 2+ (`get`/`show`)")
+		fmt.Fprintln(w, "  -c, --clip                copy password to clipboard with 45s auto-clear (`get`/`show`/`generate`)")
+		fmt.Fprintln(w, "  -l, --length N            generated password length 8..256, default 24 (`generate`)")
+		fmt.Fprintln(w, "  --no-symbols              omit punctuation in generated passwords (`generate`)")
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Run `secy %s <action> --help` for action-specific details.\n", kind)

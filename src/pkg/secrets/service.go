@@ -450,13 +450,17 @@ func (s *Server) getItemSecret(path dbus.ObjectPath, sessionPath dbus.ObjectPath
 		plain = unwrapped
 	}
 
-	params, val, err := sess.cipher.encrypt(plain)
-	if err != nil {
-		return Secret{}, errFailed(err.Error())
-	}
 	ct := rec.ContentType
 	if ct == "" {
 		ct = defaultContentType
+	}
+	outPlain := plain
+	if len(rec.Attributes) == 0 && strings.HasPrefix(ct, "text/plain") && len(vault.ParseDocumentFields(plain)) > 0 {
+		outPlain = vault.FirstLine(plain)
+	}
+	params, val, err := sess.cipher.encrypt(outPlain)
+	if err != nil {
+		return Secret{}, errFailed(err.Error())
 	}
 	return Secret{
 		Session:     sessionPath,
@@ -558,6 +562,10 @@ func (s *Server) createItem(props map[string]dbus.Variant, sec Secret, replace b
 		}
 	}
 
+	if norm, nErr := vault.NormalizePath(targetName); nErr == nil {
+		targetName = norm
+	}
+
 	var targetLevel = s.cfg.DefaultLevel
 	if matchedAttr != nil {
 		if derr := s.requireAuthForLevel(matchedAttr.Level, fmt.Sprintf("Replace secret %q", ui.SanitizeTerminalText(matchedAttr.Name))); derr != nil {
@@ -590,6 +598,9 @@ func (s *Server) createItem(props map[string]dbus.Variant, sec Secret, replace b
 		ContentType: ct,
 		Password:    plain,
 		Level:       targetLevel,
+	}
+	if rec.Username == "" && rec.URL == "" {
+		vault.SyncMetadataFromBody(&rec)
 	}
 	if rec.Level == vault.LevelTPMPAMPhrase {
 		if s.cfg.EntryPassPrompt == nil {

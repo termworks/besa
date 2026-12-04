@@ -3,13 +3,15 @@
 # zsh completion for secy
 # Install as /usr/share/zsh/site-functions/_secy
 
-local -a modes uv consent top_cmds cred_actions
+local -a modes uv consent top_cmds cred_actions pw_actions
 modes=(passphrase tpm tpm+passphrase)
 uv=(polkit fingerprint prompt)
 consent=(pam fingerprint prompt)
 top_cmds=(
 	'password:manage encrypted passwords'
+	'pw:alias for password'
 	'passkey:manage encrypted passkeys'
+	'pk:alias for passkey'
 	'serve:run the virtual FIDO2 authenticator daemon'
 	'tpm-selftest:seal and unseal a test secret, then exit'
 	'version:print version, commit hash and commit date'
@@ -18,14 +20,33 @@ top_cmds=(
 cred_actions=(
 	'init:create an empty encrypted vault'
 	'add:store or import a credential record'
-	'list:list non-secret metadata'
+	'insert:alias for add'
+	'list:list non-secret metadata as a tree or table'
+	'ls:alias for list'
 	'get:retrieve or export a secret record'
 	'delete:delete selected records'
+	'rm:alias for delete'
+	'find:search entries by path or metadata'
+	'search:alias for find'
+	'grep:alias for find'
+	'mv:move or rename an entry, folder, or passkey group'
+	'move:alias for mv'
+	'rename:alias for mv'
+	'level:change entry security level (0, 1, or 2)'
 	'rekey:change unlock mode or master passphrase'
 	'backup:write an encrypted backup bundle'
 	'restore:validate and restore an encrypted backup bundle'
 	'export:alias for get --json'
 	'import:alias for add --input'
+)
+pw_actions=(
+	$cred_actions
+	'show:print a full multi-line password entry'
+	'edit:edit a password entry in $EDITOR'
+	'generate:generate a random password and store it'
+	'gen:alias for generate'
+	'cp:copy a password entry'
+	'copy:alias for cp'
 )
 
 if (( CURRENT == 2 )) && [[ ${words[2]} != -* ]]; then
@@ -34,9 +55,13 @@ if (( CURRENT == 2 )) && [[ ${words[2]} != -* ]]; then
 fi
 
 case ${words[2]} in
-password|passkey)
+password|pw|passkey|pk)
 	if (( CURRENT == 3 )); then
-		_describe 'action' cred_actions
+		if [[ ${words[2]} == password || ${words[2]} == pw ]]; then
+			_describe 'action' pw_actions
+		else
+			_describe 'action' cred_actions
+		fi
 		return
 	fi
 	local -a cred_args
@@ -52,18 +77,28 @@ password|passkey)
 		'--input[input JSON record or backup file]:file:_files'
 		'--output[output destination file (mode 0600)]:file:_files'
 		'--backup[explicit path for automatic recovery backup]:file:_files'
+		'--table[aligned column table output for list]'
+		'--flat[alias for --table]'
 		'--json[structured JSON output]'
 		'--replace[explicitly overwrite existing record or destination vault]'
 		'--yes[skip typed destructive confirmation]'
-		'--all[allow delete selector to match multiple records]'
+		'--all[allow delete selector to match multiple records or folder]'
 		'--mlock=-[lock memory against swap (default true)]::bool:(true false)'
 		'--help[show action help]'
 	)
-	if [[ ${words[2]} == password && ${words[3]} == add ]]; then
+	if [[ ${words[2]} == password || ${words[2]} == pw ]]; then
 		cred_args+=(
 			'--username[account username]:username:'
 			'--url[site URL]:url:'
 			'--password-fd[read password bytes from fd]:fd:(0)'
+			'--multiline[read multi-line document from stdin]'
+			'--file[store raw file bytes verbatim]:file:_files'
+			'--full[print full multi-line document]'
+			'--only[print line 1 only]'
+			'--field[print one key: value field from lines 2+]:field:'
+			'--clip[copy password to clipboard with auto-clear]'
+			'--length[generated password length]:length:(16 24 32)'
+			'--no-symbols[omit punctuation in generated passwords]'
 		)
 	fi
 	_arguments -S $cred_args '*:argument:'

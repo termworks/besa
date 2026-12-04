@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.2] - 2026-12-04
+
+### <!-- 0 -->⛰️  Features
+
+- Add gopass hierarchy and commands
+
 ## [0.2.1] - 2026-12-04
 
 ### <!-- 0 -->⛰️  Features

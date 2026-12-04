@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -326,4 +327,85 @@ func (v *Vault) UpdatePassword(name string, fn func(*PasswordRecord) error) (Pas
 		return v.saveLocked()
 	})
 	return updated, err
+}
+
+// MovePasswordFolder renames all entries under srcPrefix/ to dstPrefix/ atomically.
+func (v *Vault) MovePasswordFolder(srcPrefix, dstPrefix string, replace bool) (int, error) {
+	if srcPrefix == "" || dstPrefix == "" {
+		return 0, errors.New("source and destination prefixes must not be empty")
+	}
+	if srcPrefix == dstPrefix {
+		return 0, errors.New("source and destination are identical")
+	}
+	if PathMatchesPrefix(dstPrefix, srcPrefix) {
+		return 0, fmt.Errorf("cannot move folder %q inside itself (%q)", srcPrefix, dstPrefix)
+	}
+	moved := 0
+	err := v.WithExclusiveTx(func() error {
+		if v.kind != KindPassword {
+			return errors.New("not a password vault")
+		}
+		type plan struct {
+			idx     int
+			newName string
+		}
+		var plans []plan
+		plannedDst := map[string]bool{}
+		for i, e := range v.passwords.Entries {
+			if e.Name == srcPrefix || strings.HasPrefix(e.Name, srcPrefix+"/") {
+				if e.Level == LevelTPMPAMPhrase {
+					return fmt.Errorf("level-2 entry %q must be moved individually so its passphrase encryption can be re-bound", e.Name)
+				}
+				suffix := strings.TrimPrefix(e.Name, srcPrefix)
+				dst := dstPrefix + suffix
+				if err := ValidateTextField("password name", dst, MaxNameBytes, false); err != nil {
+					return err
+				}
+				plans = append(plans, plan{idx: i, newName: dst})
+				plannedDst[dst] = true
+			}
+		}
+		if len(plans) == 0 {
+			return fmt.Errorf("no password matches %q", srcPrefix)
+		}
+
+		movingIdx := map[int]bool{}
+		for _, p := range plans {
+			movingIdx[p.idx] = true
+		}
+
+		var dropIdx map[int]bool
+		for i, e := range v.passwords.Entries {
+			if movingIdx[i] {
+				continue
+			}
+			if plannedDst[e.Name] {
+				if !replace {
+					return fmt.Errorf("destination password %q already exists (use --replace to overwrite)", e.Name)
+				}
+				if dropIdx == nil {
+					dropIdx = map[int]bool{}
+				}
+				dropIdx[i] = true
+			}
+		}
+
+		now := time.Now().UTC()
+		for _, p := range plans {
+			v.passwords.Entries[p.idx].Name = p.newName
+			v.passwords.Entries[p.idx].UpdatedAt = now
+		}
+		if len(dropIdx) > 0 {
+			kept := make([]PasswordRecord, 0, len(v.passwords.Entries)-len(dropIdx))
+			for i, e := range v.passwords.Entries {
+				if !dropIdx[i] {
+					kept = append(kept, e)
+				}
+			}
+			v.passwords.Entries = kept
+		}
+		moved = len(plans)
+		return v.saveLocked()
+	})
+	return moved, err
 }

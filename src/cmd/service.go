@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 
 	"golang.org/x/term"
@@ -91,6 +92,8 @@ type credentialService struct {
 	verifier      auth.Verifier
 	openAuth      func() (auth.Verifier, error)
 	fdOpener      func(fd int) (io.ReadCloser, bool, error)
+	clipboardFn   func([]byte) error
+	editorFn      func([]byte) ([]byte, bool, error)
 	defaultSocket string
 	skipHarden    bool
 	useTTYAgent   bool
@@ -346,7 +349,8 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 		}
 		defer harden.Zero(rec.Password)
 	} else {
-		if err := vault.ValidateTextField("password name", opts.selector, vault.MaxNameBytes, false); err != nil {
+		normName, err := vault.NormalizePath(opts.selector)
+		if err != nil {
 			return err
 		}
 		if err := vault.ValidateTextField("username", opts.username, vault.MaxFieldBytes, true); err != nil {
@@ -356,7 +360,7 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 			return err
 		}
 		rec = vault.PasswordRecord{
-			Name:     opts.selector,
+			Name:     normName,
 			Username: opts.username,
 			URL:      opts.url,
 		}
@@ -384,9 +388,17 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 
 	if opts.inputPath == "" {
 		var pw []byte
-		if opts.passwordFD >= 0 {
+		switch {
+		case opts.filePath != "":
+			pw, err = s.readInputBytes(opts.filePath, vault.MaxPasswordBytes)
+		case opts.multiline:
+			pw, err = s.readInputBytes("-", vault.MaxPasswordBytes)
+			if err == nil {
+				pw = normalizeEditorSecret(pw)
+			}
+		case opts.passwordFD >= 0:
 			pw, err = s.readSecretFD(opts.passwordFD, vault.MaxPasswordBytes, "password")
-		} else {
+		default:
 			pw, err = s.prompter.readSecret(fmt.Sprintf("Password for %s: ", ui.SanitizeTerminalText(rec.Name)), true, 1)
 		}
 		if err != nil {
@@ -394,6 +406,16 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 		}
 		defer harden.Zero(pw)
 		rec.Password = pw
+		if opts.filePath != "" || opts.multiline {
+			savedUser, savedURL := rec.Username, rec.URL
+			vault.SyncMetadataFromBody(&rec)
+			if savedUser != "" {
+				rec.Username = savedUser
+			}
+			if savedURL != "" {
+				rec.URL = savedURL
+			}
+		}
 	}
 
 	if rec.Level == vault.LevelTPMPAMPhrase {
@@ -475,6 +497,10 @@ func (s *credentialService) addPasskeyRecord(opts credentialCmdOpts) error {
 
 func (s *credentialService) listRecords(kind vault.Kind, opts credentialCmdOpts) error {
 	s.harden(opts.mlock)
+	prefix, err := vault.NormalizePrefix(opts.selector)
+	if err != nil {
+		return err
+	}
 
 	v, err := s.openExistingVault(kind, opts.vaultPath, opts.passFD)
 	if err != nil {
@@ -484,10 +510,19 @@ func (s *credentialService) listRecords(kind vault.Kind, opts credentialCmdOpts)
 
 	switch kind {
 	case vault.KindPassword:
-		entries, err := v.ListPasswords()
+		allEntries, err := v.ListPasswords()
 		if err != nil {
 			return err
 		}
+		var entries []vault.PasswordRecord
+		for _, e := range allEntries {
+			if vault.PathMatchesPrefix(e.Name, prefix) {
+				entries = append(entries, e)
+			} else {
+				harden.Zero(e.Password)
+			}
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 		if opts.jsonOut {
 			meta := make([]vault.PasswordMetadata, len(entries))
 			for i, e := range entries {
@@ -497,23 +532,54 @@ func (s *credentialService) listRecords(kind vault.Kind, opts credentialCmdOpts)
 			return writeJSONOutput(s.stdout, meta)
 		}
 		if len(entries) == 0 {
-			fmt.Fprintln(s.stderr, "The password vault is empty.")
+			if prefix != "" {
+				fmt.Fprintf(s.stderr, "No passwords under %q.\n", ui.SanitizeTerminalText(prefix))
+			} else {
+				fmt.Fprintln(s.stderr, "The password vault is empty.")
+			}
 			return nil
 		}
-		fmt.Fprintf(s.stdout, "%-28s  %-22s  %-5s  %-28s  %s\n", "NAME", "USERNAME", "LEVEL", "URL", "UPDATED")
-		for _, e := range entries {
-			fmt.Fprintf(s.stdout, "%-28s  %-22s  %-5d  %-28s  %s\n",
-				ui.Truncate(ui.SanitizeTerminalText(e.Name), 28),
-				ui.Truncate(ui.SanitizeTerminalText(e.Username), 22),
-				e.Level,
-				ui.Truncate(ui.SanitizeTerminalText(e.URL), 28),
-				e.UpdatedAt.Local().Format("2006-01-02 15:04"))
+		if opts.table {
+			fmt.Fprintf(s.stdout, "%-28s  %-22s  %-5s  %-28s  %s\n", "NAME", "USERNAME", "LEVEL", "URL", "UPDATED")
+			for _, e := range entries {
+				fmt.Fprintf(s.stdout, "%-28s  %-22s  %-5d  %-28s  %s\n",
+					ui.Truncate(ui.SanitizeTerminalText(e.Name), 28),
+					ui.Truncate(ui.SanitizeTerminalText(e.Username), 22),
+					e.Level,
+					ui.Truncate(ui.SanitizeTerminalText(e.URL), 28),
+					e.UpdatedAt.Local().Format("2006-01-02 15:04"))
+				harden.Zero(e.Password)
+			}
+			return nil
+		}
+		treeItems := make([]treeEntry, len(entries))
+		for i, e := range entries {
+			suffix := ""
+			if e.Level > 0 {
+				suffix = fmt.Sprintf("[L%d]", e.Level)
+			}
+			treeItems[i] = treeEntry{Path: e.Name, Suffix: suffix}
 			harden.Zero(e.Password)
 		}
+		writeTree(s.stdout, treeItems)
 		return nil
 
 	case vault.KindPasskey:
-		creds := v.List()
+		allCreds := v.List()
+		var creds []vault.StoredCredential
+		for _, c := range allCreds {
+			disp := vault.PasskeyDisplayPath(c)
+			if prefix == "" ||
+				vault.PathMatchesPrefix(strings.ToLower(disp), strings.ToLower(prefix)) ||
+				vault.PathMatchesPrefix(strings.ToLower(c.RPID), strings.ToLower(prefix)) {
+				creds = append(creds, c)
+			} else {
+				harden.Zero(c.PrivateKey)
+			}
+		}
+		sort.Slice(creds, func(i, j int) bool {
+			return vault.PasskeyDisplayPath(creds[i]) < vault.PasskeyDisplayPath(creds[j])
+		})
 		if opts.jsonOut {
 			meta := make([]vault.PasskeyMetadata, len(creds))
 			for i, c := range creds {
@@ -523,24 +589,45 @@ func (s *credentialService) listRecords(kind vault.Kind, opts credentialCmdOpts)
 			return writeJSONOutput(s.stdout, meta)
 		}
 		if len(creds) == 0 {
-			fmt.Fprintln(s.stderr, "The passkey vault is empty.")
+			if prefix != "" {
+				fmt.Fprintf(s.stderr, "No passkeys under %q.\n", ui.SanitizeTerminalText(prefix))
+			} else {
+				fmt.Fprintln(s.stderr, "The passkey vault is empty.")
+			}
 			return nil
 		}
-		fmt.Fprintf(s.stdout, "%-28s  %-30s  %-16s  %-5s  %5s  %s\n", "SITE", "ACCOUNT", "CREDENTIAL", "LEVEL", "USES", "CREATED")
-		for _, c := range creds {
-			account := c.UserName
-			if account == "" {
-				account = c.UserDisplay
+		if opts.table {
+			fmt.Fprintf(s.stdout, "%-28s  %-30s  %-16s  %-5s  %5s  %s\n", "SITE", "ACCOUNT", "CREDENTIAL", "LEVEL", "USES", "CREATED")
+			for _, c := range creds {
+				account := c.UserName
+				if account == "" {
+					account = c.UserDisplay
+				}
+				fmt.Fprintf(s.stdout, "%-28s  %-30s  %-16s  %-5d  %5d  %s\n",
+					ui.Truncate(ui.SanitizeTerminalText(c.RPID), 28),
+					ui.Truncate(ui.SanitizeTerminalText(account), 30),
+					vault.CredIDPrefix(c.ID),
+					c.Level,
+					c.SignCount,
+					c.CreatedAt.Local().Format("2006-01-02 15:04"))
+				harden.Zero(c.PrivateKey)
 			}
-			fmt.Fprintf(s.stdout, "%-28s  %-30s  %-16s  %-5d  %5d  %s\n",
-				ui.Truncate(ui.SanitizeTerminalText(c.RPID), 28),
-				ui.Truncate(ui.SanitizeTerminalText(account), 30),
-				vault.CredIDPrefix(c.ID),
-				c.Level,
-				c.SignCount,
-				c.CreatedAt.Local().Format("2006-01-02 15:04"))
+			return nil
+		}
+		treeItems := make([]treeEntry, len(creds))
+		for i, c := range creds {
+			usesLabel := fmt.Sprintf("%d uses", c.SignCount)
+			if c.SignCount == 1 {
+				usesLabel = "1 use"
+			}
+			suffix := fmt.Sprintf("(%s, %s)", vault.CredIDPrefix(c.ID), usesLabel)
+			if c.Level > 0 {
+				suffix = fmt.Sprintf("(%s, L%d, %s)", vault.CredIDPrefix(c.ID), c.Level, usesLabel)
+			}
+			treeItems[i] = treeEntry{Path: vault.PasskeyDisplayPath(c), Suffix: suffix}
 			harden.Zero(c.PrivateKey)
 		}
+		writeTree(s.stdout, treeItems)
 		return nil
 
 	default:
@@ -565,7 +652,11 @@ func (s *credentialService) getRecord(kind vault.Kind, opts credentialCmdOpts) e
 	var payload []byte
 	switch kind {
 	case vault.KindPassword:
-		rec, err := v.GetPassword(opts.selector)
+		normName, err := vault.NormalizePath(opts.selector)
+		if err != nil {
+			return err
+		}
+		rec, err := v.GetPassword(normName)
 		if err != nil {
 			return err
 		}
@@ -590,13 +681,22 @@ func (s *credentialService) getRecord(kind vault.Kind, opts credentialCmdOpts) e
 			defer harden.Zero(unwrapped)
 		}
 
-		if opts.jsonOut {
+		switch {
+		case opts.jsonOut:
 			payload, err = vault.MarshalPasswordExport(rec)
 			if err != nil {
 				return err
 			}
-		} else {
+		case opts.field != "":
+			val, ok := extractRecordField(rec, opts.field)
+			if !ok {
+				return fmt.Errorf("field %q not found in %q", opts.field, rec.Name)
+			}
+			payload = []byte(val)
+		case opts.full:
 			payload = append([]byte(nil), rec.Password...)
+		default:
+			payload = append([]byte(nil), vault.FirstLine(rec.Password)...)
 		}
 
 	case vault.KindPasskey:
@@ -644,6 +744,13 @@ func (s *credentialService) getRecord(kind vault.Kind, opts credentialCmdOpts) e
 	}
 	defer harden.Zero(payload)
 
+	if opts.clip {
+		if err := s.copyClipboard(payload); err != nil {
+			return err
+		}
+		s.diagf("copied %q to clipboard (clears in %ds)", ui.SanitizeTerminalText(opts.selector), int(clipboardClearDelay.Seconds()))
+		return nil
+	}
 	if opts.outputPath != "" {
 		if err := vault.WritePrivateNewFile(opts.outputPath, payload, opts.vaultPath); err != nil {
 			return err
@@ -666,25 +773,43 @@ func (s *credentialService) deleteRecords(kind vault.Kind, opts credentialCmdOpt
 
 	switch kind {
 	case vault.KindPassword:
+		normSel, err := vault.NormalizePath(opts.selector)
+		if err != nil {
+			return err
+		}
 		entries, err := v.ListPasswords()
 		if err != nil {
 			return err
 		}
 		var doomed []vault.PasswordRecord
+		var folderMatches []vault.PasswordRecord
 		var maxLvl uint8
 		for _, e := range entries {
-			if e.Name == opts.selector {
+			if e.Name == normSel {
 				doomed = append(doomed, e)
+				if e.Level > maxLvl {
+					maxLvl = e.Level
+				}
+			} else if vault.PathMatchesPrefix(e.Name, normSel) {
+				folderMatches = append(folderMatches, e)
+			}
+		}
+		if len(doomed) == 0 && len(folderMatches) > 0 {
+			if !opts.all {
+				return fmt.Errorf("folder %q contains %d password(s); pass --all to delete them", normSel, len(folderMatches))
+			}
+			doomed = folderMatches
+			for _, e := range doomed {
 				if e.Level > maxLvl {
 					maxLvl = e.Level
 				}
 			}
 		}
 		if len(doomed) == 0 {
-			return fmt.Errorf("no password matches %q", opts.selector)
+			return fmt.Errorf("no password matches %q", normSel)
 		}
 		if maxLvl >= vault.LevelTPMPAM {
-			if err := s.requireAuth(fmt.Sprintf("Delete password %q", ui.SanitizeTerminalText(opts.selector))); err != nil {
+			if err := s.requireAuth(fmt.Sprintf("Delete password %q", ui.SanitizeTerminalText(normSel))); err != nil {
 				return err
 			}
 		}
@@ -693,7 +818,7 @@ func (s *credentialService) deleteRecords(kind vault.Kind, opts credentialCmdOpt
 			fmt.Fprintf(s.stderr, "  %s  %s  (level %d)\n", ui.SanitizeTerminalText(e.Name), ui.SanitizeTerminalText(e.Username), e.Level)
 		}
 		if !opts.yes {
-			if err := s.confirmDelete(opts.selector, false); err != nil {
+			if err := s.confirmDelete(normSel, false); err != nil {
 				return err
 			}
 		}

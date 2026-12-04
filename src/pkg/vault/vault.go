@@ -118,6 +118,7 @@ type CredentialDescriptor struct {
 // StoredCredential holds one passkey record inside the passkey vault.
 type StoredCredential struct {
 	ID           []byte    `json:"id"`
+	Group        string    `json:"group,omitempty"`
 	RPID         string    `json:"rp_id"`
 	RPName       string    `json:"rp_name,omitempty"`
 	UserID       []byte    `json:"user_id"`
@@ -889,6 +890,7 @@ func equalCredentialSlices(a, b []StoredCredential) bool {
 	}
 	for i := range a {
 		if !bytes.Equal(a[i].ID, b[i].ID) ||
+			a[i].Group != b[i].Group ||
 			a[i].RPID != b[i].RPID ||
 			a[i].RPName != b[i].RPName ||
 			!bytes.Equal(a[i].UserID, b[i].UserID) ||
