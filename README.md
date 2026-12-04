@@ -1,226 +1,62 @@
 # secy
 
-A software FIDO2 authenticator and encrypted password/passkey manager for Linux.
-`secy serve` registers a virtual FIDO HID device with the kernel, so browsers
-discover it the same way they discover a hardware security key: no browser
-extension, no native messaging host, no account, no daemon socket.
+TPM-backed FIDO2 passkey authenticator and encrypted password manager for Linux.
+`secy serve` registers a virtual USB FIDO2 HID device (`/dev/uhid`), so browsers discover it like a hardware security key without extensions.
 
-Passkeys and passwords live in separate AES-256-GCM encrypted vaults
-(`~/.local/share/secy/vault.pkv` and `~/.local/share/secy/vault.pkv.passwords`),
-optionally sealed to this machine's TPM, and managed through two symmetric
-command groups (`secy password ...` and `secy passkey ...`) with strict
-fingerprint verification, shared locking, crash-safe transactions, rekeying,
-and encrypted backups.
+Passkeys and passwords live in separate AES-256-GCM vaults sealed to the machine's TPM by default, managed through symmetric CLI groups (`secy password` and `secy passkey`) or the `secy serve --broker` Unix socket daemon.
 
-```
-$ secy passkey list
-SITE                  ACCOUNT          CREDENTIAL         USES  CREATED
-dash.cloudflare.com   89fd29a150f3...  e2f02eed7cb9df6b      8  2026-09-17 20:54
-webauthn.io           alice            42e0a5c37ed7ef9e      7  2026-09-17 19:53
-```
+## Security levels
 
-Tested against Chrome and Firefox on Arch with Hyprland. It should work on any
-Linux with a TPM 2.0, `uhid`, and `fprintd`, though those are the only two
-browsers and the only desktop it has actually been run on.
+Set per entry with `--level` on `add` / `import` (or `-default-level` on `secy serve`):
 
-## Why this shape
-
-Linux has no platform authenticator. Chrome and Firefox will not talk to a
-password manager directly, so every existing option (Bitwarden, KeePassXC,
-1Password) intercepts `navigator.credentials` from a browser extension. That is
-the part that breaks, and it only ever covers the browsers you installed it in.
-
-Presenting as a USB security key sidesteps all of it.
-
-## Setup
-
-One-time, so the daemon can create HID devices without root:
-
-```sh
-echo 'KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess"' | \
-  sudo tee /etc/udev/rules.d/70-uhid-uaccess.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uhid
-```
-
-For TPM binding, grant the active local user access to the TPM resource
-manager the same way:
-
-```sh
-echo 'SUBSYSTEM=="tpmrm", KERNEL=="tpmrm[0-9]*", TAG+="uaccess"' | \
-  sudo tee /etc/udev/rules.d/70-tpmrm-uaccess.rules
-sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=tpmrm
-```
-
-Joining the `tss` group works too, but it is worse in practice. Supplementary
-groups are fixed when a process starts, and the `systemd --user` manager
-routinely survives a logout and login, so it keeps running with the credentials
-it had when you first booted. `usermod` then appears to do nothing and only a
-reboot fixes it. The udev rule takes effect immediately because ACLs are
-evaluated by UID at `open()` time, and it is narrower than the group: it is
-scoped to the active seat session rather than every process you run.
-
-If you joined the group anyway and still get `no access to /dev/tpmrm0`, check
-when the user manager started:
-
-```sh
-ps -o lstart= -p "$(pgrep -u "$USER" -x systemd)"
-```
-
-A start time from before your `usermod` means it is still running with the old
-groups, and so is every service it launched.
-
-Then install the binary where the user unit looks for it
-(`~/.local/bin/secy`):
-
-```sh
-# from a clone
-go build -o secy ./src && install -m755 secy ~/.local/bin/
-
-# or, without cloning
-GOBIN=~/.local/bin go install github.com/termworks/secy/src@latest
-```
-
-`go install` writes to `GOBIN`, or to `$(go env GOPATH)/bin` if that is
-unset. The user unit's `ExecStart` is `%h/.local/bin/secy`, so set
-`GOBIN` rather than copying afterwards. Neither command installs the udev
-rules, the systemd unit, the man page, or the shell completions. Those
-live in [`packaging/`](packaging/); copy them as that README describes, or
-keep using the udev snippets above.
-
-Then:
-
-```sh
-secy passkey init --unlock tpm    # creates the passkey vault, no passphrase needed
-secy password init --unlock tpm   # creates the password vault
-systemctl --user enable --now secy.service
-```
-
-No udev rule is needed for the HID node itself. Arch already ships
-`60-fido-id.rules`, which recognises the FIDO usage page in our report
-descriptor, tags the node `uaccess`, and grants the logged-in user an ACL.
-If a browser never offers the key, check that udev tagged the node as a
-security token. The daemon logs the node at startup as
-`presenting as /dev/hidrawN`:
-
-```sh
-udevadm info -q property -n /dev/hidrawN | grep ID_SECURITY_TOKEN
-```
-
-No `ID_SECURITY_TOKEN=1` means `60-fido-id.rules` did not match, so the node
-gets no `uaccess` ACL and the browser cannot open it.
-
-### Unlock modes
-
-| Mode | Factors | Starts unattended |
+| Level | Protection | Use case |
 |---|---|---|
-| `passphrase` | typed passphrase | no |
-| `tpm` | TPM-sealed secret | **yes** |
-| `tpm+passphrase` | both | no |
+| `0` (default) | **TPM only** | Zero prompt — API keys, scripts |
+| `1` | **TPM + PAM** | Polkit/PAM (`/etc/pam.d/polkit-1`: gaze, fingerprint, password) |
+| `2` | **TPM + PAM + passphrase** | Extra per-entry passphrase encrypting the secret inside the vault |
 
-The mode is recorded in the vault header, so the daemon and CLI only ask for
-what that vault actually needs. Migrate between modes or rotate the master
-passphrase (including same-mode rekey) with `rekey`, which stages and verifies
-all records, saves an encrypted recovery backup of the live vault and TPM blob,
-and commits atomically through a recoverable transaction journal:
+## Usage
 
 ```sh
-secy passkey rekey tpm
-secy password rekey --new-passphrase-fd 3 tpm+passphrase
-```
-
-### Managing passwords and passkeys
-
-Both `secy password` and `secy passkey` share the exact same lifecycle actions
-(`init`, `add`, `list`, `get`, `delete`, `rekey`, `backup`, `restore`) plus the
-aliases `export` (`get --json`) and `import` (`add --input FILE`). Options must
-precede positional arguments.
-
-### Per-entry security levels (`--level=0|1|2`)
-
-TPM sealing is the default storage layer (`secy password init` / `secy passkey init`
-default to `--unlock tpm`). Each individual password or passkey carries its own
-security level:
-
-| Level | Protection | Behavior |
-|---|---|---|
-| `--level=0` (default) | **TPM only** | No interactive prompt — ideal for API keys and scripts |
-| `--level=1` | **TPM + PAM (Polkit)** | Fresh Polkit/PAM check (`/etc/pam.d/polkit-1`: e.g. `gaze` → `fprintd` → `unix`) |
-| `--level=2` | **TPM + PAM + passphrase** | Fresh Polkit/PAM check **plus** a per-entry passphrase encrypting that entry's secret inside the vault |
-
-```sh
-# Initialize either vault (defaults to --unlock tpm)
+# Initialize vaults (defaults to --unlock tpm)
 secy password init
 secy passkey init
 
-# Passwords with per-entry security levels
-secy password add api/openai                                    # level 0 (TPM only)
-secy password add --level=1 --username trim example/personal    # level 1 (TPM + PAM)
-secy password add --level=2 root/recovery                       # level 2 (TPM + PAM + entry passphrase)
+# Passwords
+secy password add api/openai                         # level 0 (TPM only)
+secy password add --level=1 --username alice bank    # level 1 (TPM + PAM)
+secy password add --level=2 root/ca                  # level 2 (TPM + PAM + entry passphrase)
 secy password list
-secy password list --json
-secy password get api/openai                                    # instant, no PAM prompt
-secy password get example/personal                              # triggers Polkit/PAM
-secy password get root/recovery                                 # triggers Polkit/PAM + entry passphrase
-secy password export --output password-record.json example/personal
-secy password import --level=1 --input password-record.json
-secy password delete example/personal
+secy password get api/openai
+secy password delete bank
 
-# Passkeys (add/get import and export complete records including private keys)
+# Passkeys (same actions: init, add, list, get, delete, rekey, backup, restore, export, import)
 secy passkey list
-secy passkey list --json
-secy passkey get --output passkey-record.json CREDENTIAL_ID
-secy passkey export --output passkey-record.json CREDENTIAL_ID
-secy passkey add --level=1 --input passkey-record.json
-secy passkey import --level=2 --input passkey-record.json
-secy passkey delete CREDENTIAL_ID
-secy passkey delete --all dash.example.com
+secy passkey export --output key.json <ID>
+secy passkey import --level=1 --input key.json
 
-# Backups and restore
+# Backups & rekeying
 secy password backup --output passwords.backup
-secy passkey backup --output passkeys.backup
 secy password restore --input passwords.backup
-secy passkey restore --input passkeys.backup
+secy password rekey tpm+passphrase
+
+# Run FIDO2 authenticator + broker daemon
+secy serve --broker
 ```
 
-Notes on passkey import/export and backups:
+Options precede positional arguments. Run `secy help`, `secy password --help`, `secy passkey --help`, or `secy serve --help` for full flags.
 
-- Importing a passkey record does **not** register it with a website; website
-  registration still happens through FIDO2/WebAuthn (`secy serve`).
-- Imported passkeys can authenticate only where their credential ID and public
-  key are already registered. Restoring an older counter or using cloned
-  credentials concurrently can trigger relying-party clone detection.
-- `backup` writes a mode-0600 versioned bundle containing both the encrypted
-  vault and its TPM blob (if any). A TPM-bound backup still only decrypts on
-  the machine that sealed it; use `export`/`get` for portable plaintext
-  transfer, or rekey a duplicate to `passphrase` mode.
-- Every writer (both `secy serve` and CLI commands) coordinates through a
-  shared in-process mutex and advisory OS lock (`<vault>.lock`) plus a
-  recoverable transaction journal (`<vault>.tx`). Live daemon operations reload
-  the latest encrypted vault on each transaction so concurrent CLI edits are
-  never overwritten. If a vault is externally rekeyed to a new passphrase, the
-  running daemon clears its stale key and returns an error until restarted.
+## Install
 
-### Privileged broker mode (`secy serve --broker`)
+### NixOS (recommended)
 
-To isolate vault files and `/dev/tpmrm0` from your login user (so same-user
-processes cannot read vault files or ask the TPM to unseal directly), run
-`secy serve` as a dedicated `secy` system service:
-
-- Vault files live under `/var/lib/secy/` (`0700`, owned by `secy:secy`).
-- Only the `secy` user has access to `/dev/tpmrm0` and `/dev/uhid`; browsers
-  still discover the virtual `/dev/hidrawN` device through udev's
-  `60-fido-id.rules`.
-- `secy serve --broker` exposes `/run/secy/secy.sock` (authorized via
-  `SO_PEERCRED` for `--broker-user`). Every CLI `password`/`passkey` command
-  auto-detects `/run/secy/secy.sock` (override with `--socket PATH` or force
-  direct local mode with `--local` / `--vault PATH`).
-- Inside the daemon, every operation still requires a fresh `fprintd` scan
-  authorized via `packaging/50-secy-fprintd.rules`.
-
-On NixOS, enable the exported flake module:
+Enables the system broker (`/run/secy/secy.sock`), `/var/lib/secy`, Polkit policy (`com.termworks.secy.authenticate`), and `/dev/uhid` udev rule:
 
 ```nix
+# flake.nix
+inputs.secy.url = "github:termworks/secy";
+
+# configuration.nix
 imports = [ inputs.secy.nixosModules.secy ];
 services.secy = {
   enable = true;
@@ -228,280 +64,22 @@ services.secy = {
 };
 ```
 
-Legacy single-dash aliases (`secy -list`, `secy -forget ...`, `secy -rekey ...`,
-`secy -tpm-selftest`, `secy -version`, and daemon flags without `serve`) remain
-supported and route through the shared implementations.
-
-### Exporting a portable passphrase backup
-
-TPM binding means a copy of `vault.pkv` plus `vault.pkv.tpm` (or a TPM-mode
-`secy backup` bundle) only works on the machine that sealed it. That is the
-point, but it also means those files are not a cross-machine recovery plan:
-lose the board and they decrypt to nothing.
-
-To make a copy that opens anywhere with a passphrase, rekey a duplicate rather
-than the live vault:
+### Build from source
 
 ```sh
-cp ~/.local/share/secy/vault.pkv     /tmp/portable.pkv
-cp ~/.local/share/secy/vault.pkv.tpm /tmp/portable.pkv.tpm
-secy passkey rekey --vault /tmp/portable.pkv passphrase
-rm /tmp/portable.pkv.tpm /tmp/portable.pkv.bak-*.backup
+oslo make build            # static binary at ./secy
+# or
+go build -o secy ./src
 ```
 
-Verify it with:
+Systemd units, udev rules, Polkit policy, shell completions, and the `secy(1)` man page live in [`packaging/`](packaging/README.md).
+
+## Verification
 
 ```sh
-secy passkey list --vault /tmp/portable.pkv
+secy tpm-selftest          # verify /dev/tpmrm0 seal/unseal
+oslo make verify           # fmt, vet, unit tests, static build
 ```
-
-### Flags
-
-| Flag | Meaning |
-|---|---|
-| `-version` | print version, commit hash and commit date, then exit |
-| `-vault PATH` | vault file location |
-| `-unlock MODE` | unlock mode for a **new** vault |
-| `-rekey MODE` | re-encrypt an existing vault, then exit |
-| `-uv fingerprint\|prompt` | user verification method |
-| `-uv-strict` | deny when the sensor is unusable, instead of falling back |
-| `-passphrase-fd N` | read the passphrase from a descriptor (`0` for stdin) |
-| `-mlock` | lock memory against swap (default true, degrades with a warning) |
-| `-tpm-selftest` | seal and unseal a test secret, then exit |
-| `-auto-approve` | approve everything without prompting. Testing only |
-| `-v` | log every CTAPHID frame |
-
-`secy -h` prints the same list with defaults. The man page (`secy(1)`)
-is the full reference.
-
-`-version` prints `secy <version> (<commit>, <commit date>)`. A plain
-`go build` or `go install` fills these from the metadata Go embeds. Release
-builds stamp them explicitly, with the tag's `v` prefix (a bare `0.1.0` is
-printed as `v0.1.0` anyway):
-
-```sh
-go build -ldflags "-X main.version=v0.1.0 \
-  -X main.commit=$(git rev-parse --short HEAD) \
-  -X main.commitDate=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%d --format=%cd)" -o secy ./src -o secy .
-```
-
-## Security model
-
-Two independent layers, each covering what the other cannot:
-
-**TPM binding protects the file at rest.** A 32-byte secret is sealed to this
-machine's TPM and mixed into the vault key with HKDF. The sealed blob carries
-`FixedTPM` and `FixedParent`, so the TPM refuses to export it. Copy the vault
-and the blob to another machine and neither decrypts. Verified: a foreign blob,
-a corrupted blob, and a missing blob all fail to open the vault, the corrupted
-case being rejected by the TPM itself with `TPM_RC_INTEGRITY`.
-
-It is deliberately **not** bound to PCR values. PCR policies break on firmware
-and kernel updates, and a passkey vault that locks you out after a routine
-update is worse than one that does not resist an attacker who already has code
-execution on your running machine.
-
-**The fingerprint protects the running system.** A TPM-unlocked vault opens
-with no typing at login, so the biometric check is what stands between someone
-at your unlocked laptop and your accounts. Every registration and every
-sign-in requires a scan, on top of an explicit desktop approval that names the
-site.
-
-Other properties and security boundary:
-
-- **TPM wrapping** protects vault encryption material against use on another
-  TPM; it does not turn the stored passkeys into non-exportable TPM signing
-  keys.
-- **Passkey private keys are software P-256 key material** stored in the
-  encrypted vault. Full export/import is explicitly supported via
-  `secy passkey get`/`export` and `add`/`import`.
-- **Fingerprint authorization is enforced by software** via `fprintd` over
-  D-Bus (with pinned service-owner verification), not cryptographic biometric
-  attestation to the TPM.
-- Attestation is `"none"`. A software authenticator cannot honestly attest to
-  anything, and self-attestation would not change that.
-- `authenticatorReset` is refused. Wiping every passkey on an unauthenticated
-  USB command is not a trade worth making.
-
-What this does **not** protect against:
-
-- **Same-user code or root/kernel compromise.** Another process running as you
-  with access to the vault files and TPM device can request TPM unsealing
-  directly; root/kernel compromise is outside the application's boundary.
-- **Losing the machine's TPM.** A cleared TPM, a board replacement, or a wiped
-  `~/.local/share/secy/` means TPM-only vaults cannot decrypt. Keep portable
-  backups or another sign-in method on anything that matters.
-
-### Process hardening
-
-Applied before the vault is opened, so no decrypted key has ever existed in the
-process by the time the protections are in place:
-
-- **Core dumps are disabled**, with `RLIMIT_CORE` set to a hard zero and
-  `LimitCORE=0` in the unit. This is the one that mattered most. Without it a
-  crash writes the whole process image, every decrypted private key included,
-  to wherever `core_pattern` points, which on a systemd machine means
-  `/var/lib/systemd/coredump` on disk.
-- **`PR_SET_DUMPABLE` is cleared**, which also stops another process running as
-  the same user from attaching with `ptrace` and reading keys out of memory.
-  The flag is read back with `PR_GET_DUMPABLE` rather than trusted, since there
-  is no `/proc` file exposing it and the ownership of `/proc/[pid]` is not the
-  indicator it is commonly assumed to be.
-- **Memory is locked** with `mlockall(MCL_CURRENT|MCL_FUTURE)` so pages holding
-  keys cannot be written to swap. `-mlock=false` turns this off.
-
-None of these are fatal if they fail. A machine that refuses one is still
-better served by a working authenticator, and the log says exactly what did not
-apply.
-
-#### Locked memory needs two limits raised, not one
-
-`mlockall` fails with `ENOMEM` under the usual 8 MB `RLIMIT_MEMLOCK`, because
-that is below the daemon's own resident size. `LimitMEMLOCK=64M` in the user
-unit is **not sufficient on its own**: a user unit cannot raise a hard rlimit
-above the one the `systemd --user` manager itself holds, since that requires
-`CAP_SYS_RESOURCE`. The manager's ceiling has to be raised first:
-
-```sh
-sudo mkdir -p /etc/systemd/system/user@.service.d
-printf '[Service]\nLimitMEMLOCK=64M\n' | \
-  sudo tee /etc/systemd/system/user@.service.d/20-memlock.conf
-sudo systemctl daemon-reload
-```
-
-Then reboot. A relogin is not enough, because the `systemd --user` manager
-commonly survives it and keeps the limits it started with.
-
-Skipping all of this is reasonable if your swap sits on an encrypted volume,
-which already covers the threat that locking memory addresses. The daemon says
-so in the warning it logs.
-
-### A note on `-uv-strict`
-
-With the flag, a sensor that cannot be reached denies the request. Without it,
-the daemon falls back to the desktop approval you just gave and logs loudly.
-
-The installed service sets it. That is an example of failing closed, not a
-setting tuned to one machine. Some readers wedge after suspend when USB
-re-enumerates; if that locks you out, drop the flag from the unit or run the
-daemon by hand with `-uv prompt` until the sensor is usable again. Failing
-closed is the right default for a vault that unlocks itself at login.
-
-## Testing
-
-`src/ctaptest` is an independent CTAP2 client. It deliberately redefines the
-wire structs rather than importing the daemon's, so an encoding mistake cannot
-cancel itself out across both sides.
-
-```sh
-go build -o secy ./src && go build -o ctaptest ./src/ctaptest
-./secy -vault /tmp/test.pkv -auto-approve -passphrase-fd 0 <<< 'testpass123' &
-./ctaptest /dev/hidrawN        # the daemon logs which node it became
-```
-
-It registers a credential, authenticates with it, and verifies the ECDSA
-signature against the public key from registration. It also checks a negative
-control (a wrong challenge must fail), that the signature counter advances, and
-that an unregistered relying party gets `NO_CREDENTIALS`.
-
-Pass `-state FILE` to register in one run and verify in a later one, which is
-how the across-restart and across-rekey checks work.
-
-`secy -tpm-selftest` exercises the TPM path on its own: seal, unseal,
-confirm two seals differ, and confirm a corrupted blob is rejected.
-
-
-
-## Browser notes
-
-Everything below was measured against this authenticator on one machine, using
-`probe/`. It is recorded because it is not obvious and it cost a while to work
-out, not because it is authoritative.
-
-### Firefox is the better client
-
-Measured on the same vault, Firefox goes straight to the fingerprint while
-Chrome shows a transport picker first. The reason is architectural, not
-cosmetic:
-
-| | Chrome | Firefox |
-|---|---|---|
-| Hybrid (phone/QR) transport | yes, so a picker is required | none |
-| Built-in passkey store | yes, competes for registrations | none |
-| `.dummy` sentinel registration | yes | not observed |
-| Silent probe calls per request | 2 to 3 | 1 |
-
-Firefox on Linux uses `authenticator-rs`, which speaks USB HID only. With no
-phone transport to offer there is nothing to disambiguate, so the request
-reaches this authenticator immediately.
-
-The second row matters more than the first. Chrome may quietly register a
-passkey into its own profile store instead of this vault, and you would not
-find out until you looked. Firefox has no such store, so anything registered
-through it lands here.
-
-Prefer Firefox for registering passkeys you intend to keep.
-
-### Chrome's transport picker
-
-Chrome shows a "Passkeys & Security Keys" sheet with a QR code before handing
-the request to us. That is Chrome's UI, driven by what the site asks for, and
-nothing an authenticator advertises changes it. Measured with `probe/`:
-
-Measured as the delay between the page calling `navigator.credentials.get()`
-and the daemon being asked for a fingerprint. That gap is the picker:
-
-| Request shape | Delay before reaching us | Picker |
-|---|---|---|
-| empty `allowCredentials` (usernameless) | 4.8s | yes |
-| `allowCredentials` + `transports: ["usb"]` | 1.0s | no |
-| `allowCredentials`, no transport hint | 0.3s | no |
-| `hints: ["security-key"]` | 3.8s | some UI |
-
-Naming the credential is what matters. Any site with a username step sends
-`allowCredentials` and goes straight to the fingerprint. Only usernameless
-flows show the QR sheet, because there Chrome genuinely cannot know whether the
-passkey is on this machine or on a phone, and no authenticator-side setting
-can or should override that.
-
-### Chrome has its own passkey store
-
-Chrome on Linux now registers passkeys into the browser profile. When a site
-does not constrain `authenticatorAttachment`, Chrome may quietly use that
-instead of this vault, and our fingerprint prompt is left waiting for a touch
-that never comes until it times out.
-
-Tell them apart by `authenticatorAttachment` on the created credential:
-
-- `cross-platform` is this vault
-- `platform` with transports `["hybrid","internal"]` is Chrome's own store
-
-Do not use `getTransports()` for this. We advertise CTAP 2.0, which has no
-transports field, so Chrome reports `[]` for our credentials and a check for
-`"usb"` will mislabel them.
-
-`probe/` is a local page for testing all of this. Serve it with
-`python3 -m http.server 8765 --bind 127.0.0.1` and open
-<http://localhost:8765/>; `localhost` is a secure context, so WebAuthn works.
-
-### Throwaway probe registrations
-
-Chrome sends a registration for the RP ID `.dummy` to force a user gesture
-without revealing which credentials an authenticator holds. A real security key
-fails it. We refuse any RP ID that cannot be a domain, which keeps the junk out
-of the vault and, more importantly, avoids asking for a fingerprint that
-authorises nothing.
-
-Clients also fire two `getAssertion` calls milliseconds apart for a single
-sign-in. `-uv-grace` (default 5s) lets the second reuse the scan the first just
-completed, scoped to the same site, so one sign-in costs one touch. Set
-`-uv-grace 0` to require a scan every time.
-
-## Not implemented
-
-- **CTAP2.1**, credential management over USB, and PIN protocols.
-- **CTAPHID_CANCEL during a prompt.** The approval dialog blocks the read loop,
-  so a cancelled WebAuthn request times out rather than aborting immediately.
 
 ## License
 
