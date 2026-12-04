@@ -17,7 +17,7 @@ _besa() {
 	local uv="polkit fingerprint prompt"
 	local consent="pam fingerprint prompt"
 
-	local cred_opts="--vault --socket --local --unlock --level --recipient --identity --pcr --role --label --no-tpm --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --table --flat --json --replace --yes --all --mlock --mlock=false --help"
+	local cred_opts="--vault --socket --local --unlock --level --recipient --identity --recover --no-recovery --pcr --role --label --no-tpm --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --table --flat --json --replace --yes --all --mlock --mlock=false --help"
 	local pw_opts="$cred_opts --username --url --password-fd --multiline --file --full --only --field --clip --length --no-symbols"
 	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -default-level -mlock -mlock=false -auto-approve -passphrase-fd -v -secrets -secrets=false -broker -broker-socket -broker-user -no-uhid -h"
 	local opts="-vault -password-vault -unlock -rekey -uv -uv-strict -consent -uv-grace -default-level

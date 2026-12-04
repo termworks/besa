@@ -146,3 +146,72 @@ func TestAgeCLIFullLifecycleAndMultiPCEnroll(t *testing.T) {
 		t.Fatalf("expected 100%% PQ status: code=%d err=%q", code, stderr)
 	}
 }
+
+func TestAgeCLILevel2YubiKeyRecoveryAndReset(t *testing.T) {
+	restore := tpm.SetProvider(newFakeTPM(t))
+	defer restore()
+
+	ykID, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idFile := filepath.Join(t.TempDir(), "identity.txt")
+	if err := os.WriteFile(idFile, []byte(ykID.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pwVault := filepath.Join(t.TempDir(), "vault.pkv.password")
+	h := newTestHarness(true)
+	if code, _, stderr := h.run("pw", "init", "--vault", pwVault, "--unlock", "age", "--label", "core", "--recipient", "yk="+ykID.Recipient().String()); code != 0 {
+		t.Fatalf("pw init: %s", stderr)
+	}
+
+	h.fds[4] = "my-l2-secret\n"
+	h.fds[5] = "old-passphrase\n"
+	if code, _, stderr := h.run("pw", "add", "--vault", pwVault, "--level", "2", "--password-fd", "4", "--entry-passphrase-fd", "5", "bank/master"); code != 0 {
+		t.Fatalf("add L2: %s", stderr)
+	}
+
+	// Normal passphrase unlock succeeds without YubiKey.
+	h.fds[5] = "old-passphrase\n"
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "--entry-passphrase-fd", "5", "bank/master"); code != 0 || out != "my-l2-secret" {
+		t.Fatalf("get L2 with passphrase = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// YubiKey recovery unlocks without knowing the passphrase.
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "--recover", "--identity", idFile, "bank/master"); code != 0 || out != "my-l2-secret" {
+		t.Fatalf("get L2 with --recover = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// Reset forgotten passphrase via `level --recover <name> 2`.
+	h.fds[6] = "new-passphrase\n"
+	if code, _, stderr := h.run("pw", "level", "--vault", pwVault, "--recover", "--identity", idFile, "--entry-passphrase-fd", "6", "bank/master", "2"); code != 0 {
+		t.Fatalf("level --recover reset: %s", stderr)
+	}
+
+	h.fds[5] = "old-passphrase\n"
+	if code, _, _ := h.run("pw", "get", "--vault", pwVault, "--entry-passphrase-fd", "5", "bank/master"); code == 0 {
+		t.Fatal("expected old passphrase to fail after reset")
+	}
+	h.fds[6] = "new-passphrase\n"
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "--entry-passphrase-fd", "6", "bank/master"); code != 0 || out != "my-l2-secret" {
+		t.Fatalf("get L2 with new passphrase = (%d, %q, %q)", code, out, stderr)
+	}
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "--recover", "--identity", idFile, "bank/master"); code != 0 || out != "my-l2-secret" {
+		t.Fatalf("get L2 with --recover after reset = (%d, %q, %q)", code, out, stderr)
+	}
+
+	// Opt-out via --no-recovery omits RecoverySecret.
+	h.fds[4] = "strict-l2-secret\n"
+	h.fds[5] = "strict-pass\n"
+	if code, _, stderr := h.run("pw", "add", "--vault", pwVault, "--level", "2", "--no-recovery", "--password-fd", "4", "--entry-passphrase-fd", "5", "bank/strict"); code != 0 {
+		t.Fatalf("add L2 --no-recovery: %s", stderr)
+	}
+	if code, _, _ := h.run("pw", "get", "--vault", pwVault, "--recover", "--identity", idFile, "bank/strict"); code == 0 {
+		t.Fatal("expected --recover to fail for --no-recovery entry")
+	}
+	h.fds[5] = "strict-pass\n"
+	if code, out, stderr := h.run("pw", "get", "--vault", pwVault, "--entry-passphrase-fd", "5", "bank/strict"); code != 0 || out != "strict-l2-secret" {
+		t.Fatalf("get strict L2 = (%d, %q, %q)", code, out, stderr)
+	}
+}

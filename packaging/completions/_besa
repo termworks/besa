@@ -76,6 +76,8 @@ password|pw|passkey|pk)
 		'--level[entry security level (0=TPM, 1=PolicySigned TPM+PAM, 2=phrase, 3=YubiKey)]:level:(0 1 2 3)'
 		'--recipient[extra age recipient for init/rekey]:recipient:'
 		'--identity[age/YubiKey identity file]:file:_files'
+		'--recover[unlock level-2 entry via YubiKey without passphrase]'
+		'--no-recovery[omit YubiKey recovery ciphertext on level-2 entry]'
 		'--pcr[optional TPM PCR indices (e.g. 7)]:pcrs:(7 0,7)'
 		'--role[recipient role]:role:(yubikey recovery tpm-l0 tpm-l1)'
 		'--label[machine or recipient label]:label:'

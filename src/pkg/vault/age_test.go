@@ -257,3 +257,97 @@ func TestAgeVaultMergeAndRekeyFromLegacy(t *testing.T) {
 	v2.Close()
 	legacy.Close()
 }
+
+func TestAgeVaultLevel2RecoveryAndRotation(t *testing.T) {
+	t.Cleanup(tpm.SetProvider(newSimTPM(t)))
+	yk1, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	yk2, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	pwPath := filepath.Join(dir, "vault.pkv.password")
+	v, err := CreateAge(pwPath, KindPassword, AgeCreateOptions{
+		HostLabel: "core",
+		ExtraRecipients: []RecipientRecord{
+			{Label: "yk-primary", Role: agevault.RoleYubiKey, Recipient: yk1.Recipient().String()},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	plain := []byte("top-secret-l2")
+	locked, err := SealEntrySecret(KindPassword, "vault/master", []byte("pass-1"), plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recov, err := v.SealLevel2Recovery(plain)
+	if err != nil || len(recov) == 0 {
+		t.Fatalf("SealLevel2Recovery = (%d, %v)", len(recov), err)
+	}
+	if err := v.AddPassword(PasswordRecord{
+		Name:           "vault/master",
+		Level:          LevelTPMPAMPhrase,
+		LockedSecret:   locked,
+		RecoverySecret: recov,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify TPM L0 and L1 keys cannot decrypt Level 2 recovery ciphertext.
+	l0Sealed, _ := agevault.LoadSealedIdentity(agevault.MachineIdentityPath(dir, agevault.RoleTPML0))
+	l0ID, _ := l0Sealed.Unseal(tpm.UnsealAuth{})
+	if _, err := agevault.Decrypt(recov, l0ID); err == nil {
+		t.Fatal("L0 TPM decrypted Level-2 recovery ciphertext")
+	}
+	l1Sealed, _ := agevault.LoadSealedIdentity(agevault.MachineIdentityPath(dir, agevault.RoleTPML1))
+	signer, _ := agevault.LoadPolkitSigner(dir)
+	l1ID, _ := l1Sealed.Unseal(tpm.UnsealAuth{Signer: signer})
+	if _, err := agevault.Decrypt(recov, l1ID); err == nil {
+		t.Fatal("L1 TPM decrypted Level-2 recovery ciphertext")
+	}
+
+	got, err := v.UnsealLevel2Recovery(recov, []age.Identity{yk1})
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("UnsealLevel2Recovery(yk1) = (%q, %v)", got, err)
+	}
+
+	// Add second YubiKey and rotate Level 2 recovery ciphertext.
+	if err := v.AddRecipient(RecipientRecord{
+		Label:     "yk-backup",
+		Role:      agevault.RoleYubiKey,
+		Recipient: yk2.Recipient().String(),
+	}, []age.Identity{yk1}); err != nil {
+		t.Fatalf("AddRecipient yk2: %v", err)
+	}
+	rec, err := v.GetPassword("vault/master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2, err := v.UnsealLevel2Recovery(rec.RecoverySecret, []age.Identity{yk2})
+	if err != nil || !bytes.Equal(got2, plain) {
+		t.Fatalf("UnsealLevel2Recovery(yk2) = (%q, %v)", got2, err)
+	}
+
+	// Remove yk1 and verify yk1 can no longer recover while yk2 still can.
+	if _, err := v.RemoveRecipient("yk-primary", []age.Identity{yk2}); err != nil {
+		t.Fatalf("RemoveRecipient yk1: %v", err)
+	}
+	rec, err = v.GetPassword("vault/master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.UnsealLevel2Recovery(rec.RecoverySecret, []age.Identity{yk1}); err == nil {
+		t.Fatal("removed yk1 still decrypted Level-2 recovery ciphertext")
+	}
+	got2, err = v.UnsealLevel2Recovery(rec.RecoverySecret, []age.Identity{yk2})
+	if err != nil || !bytes.Equal(got2, plain) {
+		t.Fatalf("UnsealLevel2Recovery(yk2 after remove) = (%q, %v)", got2, err)
+	}
+}

@@ -245,6 +245,16 @@ func (v *Vault) level1RecipientStringsLocked() []string {
 	return out
 }
 
+func (v *Vault) level2RecoveryRecipientStringsLocked() []string {
+	var out []string
+	for _, r := range v.recipientsSliceLocked() {
+		if r.Role == agevault.RoleYubiKey || r.Role == agevault.RoleRecovery {
+			out = append(out, r.Recipient)
+		}
+	}
+	return out
+}
+
 func (v *Vault) level3RecipientStringsLocked() []string {
 	var out []string
 	for _, r := range v.recipientsSliceLocked() {
@@ -293,6 +303,27 @@ func (v *Vault) unsealLevel1Locked(locked []byte, extraIDs []age.Identity) ([]by
 	return agevault.Decrypt(locked, ids...)
 }
 
+func (v *Vault) sealLevel2RecoveryLocked(plain []byte) ([]byte, error) {
+	if v.mode != ModeAge {
+		return nil, nil
+	}
+	recs := v.level2RecoveryRecipientStringsLocked()
+	if len(recs) == 0 {
+		return nil, nil
+	}
+	return agevault.Encrypt(plain, recs)
+}
+
+func (v *Vault) unsealLevel2RecoveryLocked(recovery []byte, extraIDs []age.Identity) ([]byte, error) {
+	if len(recovery) == 0 {
+		return nil, errors.New("level-2 entry has no YubiKey/recovery ciphertext")
+	}
+	if len(extraIDs) == 0 {
+		return nil, errors.New("level-2 recovery requires your YubiKey/recovery identity (pass --identity or set BESA_AGE_IDENTITY)")
+	}
+	return agevault.Decrypt(recovery, extraIDs...)
+}
+
 func (v *Vault) sealLevel3Locked(plain []byte) ([]byte, error) {
 	recs := v.level3RecipientStringsLocked()
 	if len(recs) == 0 {
@@ -329,6 +360,24 @@ func (v *Vault) UnsealLevel1Secret(locked []byte, extraIDs []age.Identity) ([]by
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.unsealLevel1Locked(locked, extraIDs)
+}
+
+// SealLevel2Recovery encrypts a level-2 recovery copy to YubiKey/recovery recipients only (no TPM).
+func (v *Vault) SealLevel2Recovery(plain []byte) ([]byte, error) {
+	var out []byte
+	err := v.WithExclusiveTx(func() error {
+		var sErr error
+		out, sErr = v.sealLevel2RecoveryLocked(plain)
+		return sErr
+	})
+	return out, err
+}
+
+// UnsealLevel2Recovery decrypts a level-2 RecoverySecret using YubiKey/recovery identity only.
+func (v *Vault) UnsealLevel2Recovery(recovery []byte, extraIDs []age.Identity) ([]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.unsealLevel2RecoveryLocked(recovery, extraIDs)
 }
 
 // SealLevel3Secret encrypts a level-3 entry secret ONLY to YubiKey recipient(s) (no TPM).
@@ -404,6 +453,48 @@ func (v *Vault) reencryptLevel1EntriesLocked(extraIDs []age.Identity) error {
 		harden.Zero(c.PrivateKey)
 		c.PrivateKey = nil
 		c.LockedSecret = locked
+	}
+	return nil
+}
+
+func (v *Vault) reencryptLevel2RecoveryLocked(extraIDs []age.Identity) error {
+	if len(v.level2RecoveryRecipientStringsLocked()) == 0 {
+		return nil
+	}
+	if v.kind == KindPassword {
+		for i := range v.passwords.Entries {
+			e := &v.passwords.Entries[i]
+			if e.Level != LevelTPMPAMPhrase || len(e.RecoverySecret) == 0 {
+				continue
+			}
+			plain, err := v.unsealLevel2RecoveryLocked(e.RecoverySecret, extraIDs)
+			if err != nil {
+				return fmt.Errorf("re-encrypting level-2 recovery for password %q: %w", e.Name, err)
+			}
+			recov, err := v.sealLevel2RecoveryLocked(plain)
+			harden.Zero(plain)
+			if err != nil {
+				return err
+			}
+			e.RecoverySecret = recov
+		}
+		return nil
+	}
+	for i := range v.contents.Credentials {
+		c := &v.contents.Credentials[i]
+		if c.Level != LevelTPMPAMPhrase || len(c.RecoverySecret) == 0 {
+			continue
+		}
+		plain, err := v.unsealLevel2RecoveryLocked(c.RecoverySecret, extraIDs)
+		if err != nil {
+			return fmt.Errorf("re-encrypting level-2 recovery for passkey %s: %w", c.RPID, err)
+		}
+		recov, err := v.sealLevel2RecoveryLocked(plain)
+		harden.Zero(plain)
+		if err != nil {
+			return err
+		}
+		c.RecoverySecret = recov
 	}
 	return nil
 }
@@ -601,6 +692,11 @@ func (v *Vault) AddRecipient(rec RecipientRecord, extraIDs []age.Identity) error
 				return err
 			}
 		}
+		if (rec.Role == agevault.RoleYubiKey || rec.Role == agevault.RoleRecovery) && len(extraIDs) > 0 {
+			if err := v.reencryptLevel2RecoveryLocked(extraIDs); err != nil {
+				return err
+			}
+		}
 		if rec.Role == agevault.RoleYubiKey && len(extraIDs) > 0 {
 			if err := v.reencryptLevel3EntriesLocked(extraIDs); err != nil {
 				return err
@@ -647,6 +743,14 @@ func (v *Vault) RemoveRecipient(selector string, extraIDs []age.Identity) (int, 
 		v.setRecipientsSliceLocked(kept)
 		if len(v.level1RecipientStringsLocked()) > 0 {
 			if err := v.reencryptLevel1EntriesLocked(extraIDs); err != nil {
+				return err
+			}
+		}
+		if len(extraIDs) > 0 {
+			if err := v.reencryptLevel2RecoveryLocked(extraIDs); err != nil {
+				return err
+			}
+			if err := v.reencryptLevel3EntriesLocked(extraIDs); err != nil {
 				return err
 			}
 		}

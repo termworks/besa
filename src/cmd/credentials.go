@@ -234,6 +234,8 @@ type credentialCmdOpts struct {
 	role          string
 	label         string
 	noTPM         bool
+	recover       bool
+	noRecovery    bool
 }
 
 func resolveBrokerSocketForCmd(svc *credentialService, opts credentialCmdOpts) string {
@@ -382,6 +384,8 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 		roleSet       bool
 		labelSet      bool
 		noTPMSet      bool
+		recoverSet    bool
+		noRecoverySet bool
 		positionals   []string
 		endOfFlags    bool
 	)
@@ -695,6 +699,20 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 			}
 			opts.noTPM = b
 			noTPMSet = true
+		case "recover":
+			b, err := parseBoolVal("--recover", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.recover = b
+			recoverSet = true
+		case "no-recovery":
+			b, err := parseBoolVal("--no-recovery", inline, hasInline)
+			if err != nil {
+				return opts, err
+			}
+			opts.noRecovery = b
+			noRecoverySet = true
 		default:
 			return opts, fmt.Errorf("unknown flag %q for `besa %s %s`", arg, kind, action)
 		}
@@ -759,6 +777,12 @@ func parseCredentialFlags(kind vault.Kind, action, aliasUsed string, args []stri
 	}
 	if noTPMSet && action != "init" && action != "rekey" {
 		return opts, errors.New("--no-tpm is only valid with `init` and `rekey`")
+	}
+	if recoverSet && action != "get" && action != "show" && action != "edit" && action != "mv" && action != "cp" && action != "level" {
+		return opts, errors.New("--recover is only valid with `get`, `show`, `edit`, `mv`, `cp`, and `level`")
+	}
+	if noRecoverySet && action != "add" && action != "generate" && action != "edit" && action != "level" && action != "mv" && action != "cp" {
+		return opts, errors.New("--no-recovery is only valid with `add`, `generate`, `edit`, `level`, `mv`, and `cp`")
 	}
 	_ = identitySet
 	if tableSet && action != "list" {
@@ -998,6 +1022,8 @@ func printGroupHelp(w io.Writer, kind vault.Kind) {
 	fmt.Fprintln(w, "  --level 0|1|2|3           entry security level on `add`/`generate`/`edit` (0=TPM, 1=TPM+PAM, 2=phrase, 3=YubiKey)")
 	fmt.Fprintln(w, "  --recipient [LBL=]REC     extra age recipient for `init`/`rekey` (repeatable, e.g. YubiKey age1tagpq1...)")
 	fmt.Fprintln(w, "  --identity FILE           age/YubiKey identity file (default: $BESA_AGE_IDENTITY or ~/.local/share/besa/identity.txt)")
+	fmt.Fprintln(w, "  --recover                 unlock a level-2 entry via YubiKey/recovery identity without its passphrase")
+	fmt.Fprintln(w, "  --no-recovery             omit YubiKey recovery ciphertext when sealing a level-2 entry")
 	fmt.Fprintln(w, "  --pcr LIST                optional TPM PCR indices for `init`/`rekey`/`enroll` (e.g. --pcr 7; off by default)")
 	fmt.Fprintln(w, "  --role ROLE               recipient role (yubikey, recovery, tpm-l0, tpm-l1)")
 	fmt.Fprintln(w, "  --label NAME              label for machine/recipient enrollment")

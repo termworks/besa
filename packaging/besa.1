@@ -137,6 +137,12 @@ Extra age recipient for \fBinit\fR / \fBrekey\fR (repeatable; e.g. YubiKey \fBag
 .BI \-\-identity " FILE"
 External age/YubiKey identity file (default: \fB$BESA_AGE_IDENTITY\fR or \fI~/.local/share/besa/identity.txt\fR).
 .TP
+.B \-\-recover
+Unlock a level-2 entry using your YubiKey/recovery identity without knowing its passphrase (works with \fBget\fR, \fBshow\fR, \fBedit\fR, \fBmv\fR, \fBcp\fR, and \fBlevel\fR; \fBlevel \-\-recover <name> 2\fR resets a forgotten level-2 passphrase).
+.TP
+.B \-\-no\-recovery
+Omit the YubiKey/recovery PQ age ciphertext when sealing a level-2 entry (passphrase-only, unrecoverable if forgotten).
+.TP
 .BI \-\-pcr " LIST"
 Optional comma-separated TPM PCR indices for \fBinit\fR / \fBrekey\fR / \fBenroll\fR (e.g. \fB\-\-pcr 7\fR; off by default).
 .TP

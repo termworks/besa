@@ -334,6 +334,7 @@ func (s *credentialService) editPassword(opts credentialCmdOpts) error {
 
 	rec.Password = append([]byte(nil), clean...)
 	rec.LockedSecret = nil
+	rec.RecoverySecret = nil
 	vault.SyncMetadataFromBody(&rec)
 
 	ep2, err := s.sealPasswordByLevel(v, &rec, clean, opts, entryPass)
@@ -489,22 +490,21 @@ func (s *credentialService) copyPassword(opts credentialCmdOpts) error {
 	cp.UpdatedAt = time.Time{}
 
 	if cp.Level == vault.LevelTPMPAMPhrase {
-		ep, err := s.readEntryPassphrase(opts.entryPassFD, false, src)
-		if err != nil {
-			return err
+		plain, ep, err := s.unsealPasswordByLevel(v, &rec, opts)
+		if len(ep) > 0 {
+			defer harden.Zero(ep)
 		}
-		defer harden.Zero(ep)
-		plain, err := vault.UnsealEntrySecret(vault.KindPassword, src, ep, rec.LockedSecret)
 		if err != nil {
 			return err
 		}
 		defer harden.Zero(plain)
-		locked, err := vault.SealEntrySecret(vault.KindPassword, dst, ep, plain)
+		epNew, err := s.sealPasswordByLevel(v, &cp, plain, opts, ep)
+		if len(epNew) > 0 && len(ep) == 0 {
+			defer harden.Zero(epNew)
+		}
 		if err != nil {
 			return err
 		}
-		cp.Password = nil
-		cp.LockedSecret = locked
 	}
 
 	if err := v.AddPassword(cp, opts.replace); err != nil {
@@ -559,22 +559,21 @@ func (s *credentialService) moveRecords(kind vault.Kind, opts credentialCmdOpts)
 			moved := rec
 			moved.Name = dst
 			if moved.Level == vault.LevelTPMPAMPhrase {
-				ep, err := s.readEntryPassphrase(opts.entryPassFD, false, src)
-				if err != nil {
-					return err
+				plain, ep, err := s.unsealPasswordByLevel(v, &rec, opts)
+				if len(ep) > 0 {
+					defer harden.Zero(ep)
 				}
-				defer harden.Zero(ep)
-				plain, err := vault.UnsealEntrySecret(vault.KindPassword, src, ep, rec.LockedSecret)
 				if err != nil {
 					return err
 				}
 				defer harden.Zero(plain)
-				locked, err := vault.SealEntrySecret(vault.KindPassword, dst, ep, plain)
+				epNew, err := s.sealPasswordByLevel(v, &moved, plain, opts, ep)
+				if len(epNew) > 0 && len(ep) == 0 {
+					defer harden.Zero(epNew)
+				}
 				if err != nil {
 					return err
 				}
-				moved.Password = nil
-				moved.LockedSecret = locked
 			}
 
 			if err := v.AddPassword(moved, opts.replace); err != nil {
@@ -771,7 +770,7 @@ func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOp
 			return err
 		}
 		defer harden.Zero(rec.Password)
-		if rec.Level == targetLevel {
+		if rec.Level == targetLevel && !(opts.recover && targetLevel == vault.LevelTPMPAMPhrase) {
 			s.diagf("password %q is already at level %d", ui.SanitizeTerminalText(rec.Name), targetLevel)
 			return nil
 		}
@@ -804,6 +803,7 @@ func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOp
 			r.Level = updatedRec.Level
 			r.Password = updatedRec.Password
 			r.LockedSecret = updatedRec.LockedSecret
+			r.RecoverySecret = updatedRec.RecoverySecret
 			return nil
 		}); err != nil {
 			return err
@@ -825,7 +825,7 @@ func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOp
 		}
 		cred := matches[0]
 		defer harden.Zero(cred.PrivateKey)
-		if cred.Level == targetLevel {
+		if cred.Level == targetLevel && !(opts.recover && targetLevel == vault.LevelTPMPAMPhrase) {
 			s.diagf("passkey %s is already at level %d", ui.SanitizeTerminalText(vault.PasskeyDisplayPath(cred)), targetLevel)
 			return nil
 		}
@@ -858,6 +858,7 @@ func (s *credentialService) setRecordLevel(kind vault.Kind, opts credentialCmdOp
 			c.Level = updatedCred.Level
 			c.PrivateKey = updatedCred.PrivateKey
 			c.LockedSecret = updatedCred.LockedSecret
+			c.RecoverySecret = updatedCred.RecoverySecret
 			return nil
 		}); err != nil {
 			return err
