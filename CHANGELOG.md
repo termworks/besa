@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.1] - 2026-12-04
+
+### <!-- 0 -->⛰️  Features
+
+- Add org.freedesktop.secrets API
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Silence hardening logs on CLI commands
+
+### <!-- 3 -->📚 Documentation
+
+- Simplify README
+
 ## [0.2.0] - 2026-12-04
 
 ### <!-- 0 -->⛰️  Features
