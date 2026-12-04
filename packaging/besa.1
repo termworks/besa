@@ -135,7 +135,7 @@ Per-entry security level: \fB0\fR (TPM only, default), \fB1\fR (PolicySigned TPM
 Extra age recipient for \fBinit\fR / \fBrekey\fR (repeatable; e.g. YubiKey \fBage1tagpq1...\fR).
 .TP
 .BI \-\-identity " FILE"
-External age/YubiKey identity file (default: \fB$BESA_AGE_IDENTITY\fR or \fI~/.config/besa/identity.txt\fR).
+External age/YubiKey identity file (default: \fB$BESA_AGE_IDENTITY\fR or \fI~/.local/share/besa/identity.txt\fR).
 .TP
 .BI \-\-pcr " LIST"
 Optional comma-separated TPM PCR indices for \fBinit\fR / \fBrekey\fR / \fBenroll\fR (e.g. \fB\-\-pcr 7\fR; off by default).

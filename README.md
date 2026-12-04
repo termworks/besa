@@ -26,7 +26,7 @@ besa pw init --unlock age --recipient age1tagpq1...
 besa pk init --unlock age --recipient age1tagpq1...
 
 # Enroll a second PC (one YubiKey tap adds its L0+L1 PQ TPM keys)
-besa pw enroll --identity ~/.config/age/yubikey.txt
+besa pw enroll --identity ~/.local/share/besa/identity.txt
 besa pw recipients                                    # inspect recipients & PQ audit
 besa pw merge /path/to/other/vault.pkv.password       # per-entry merge by UpdatedAt
 

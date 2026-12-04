@@ -997,7 +997,7 @@ func printGroupHelp(w io.Writer, kind vault.Kind) {
 	fmt.Fprintln(w, "  --unlock MODE             creation mode for `init`: tpm (default), age, passphrase, tpm+passphrase")
 	fmt.Fprintln(w, "  --level 0|1|2|3           entry security level on `add`/`generate`/`edit` (0=TPM, 1=TPM+PAM, 2=phrase, 3=YubiKey)")
 	fmt.Fprintln(w, "  --recipient [LBL=]REC     extra age recipient for `init`/`rekey` (repeatable, e.g. YubiKey age1tagpq1...)")
-	fmt.Fprintln(w, "  --identity FILE           age/YubiKey identity file (default: $BESA_AGE_IDENTITY or ~/.config/besa/identity.txt)")
+	fmt.Fprintln(w, "  --identity FILE           age/YubiKey identity file (default: $BESA_AGE_IDENTITY or ~/.local/share/besa/identity.txt)")
 	fmt.Fprintln(w, "  --pcr LIST                optional TPM PCR indices for `init`/`rekey`/`enroll` (e.g. --pcr 7; off by default)")
 	fmt.Fprintln(w, "  --role ROLE               recipient role (yubikey, recovery, tpm-l0, tpm-l1)")
 	fmt.Fprintln(w, "  --label NAME              label for machine/recipient enrollment")
