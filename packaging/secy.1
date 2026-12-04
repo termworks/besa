@@ -146,12 +146,12 @@ root aliases:
 .BI \-vault " PATH"
 Path to the encrypted passkey vault file.
 Default:
-.I $XDG_DATA_HOME/secy/vault.pkv
+.I $XDG_DATA_HOME/secy/vault.pkv.passkey
 or
-.IR ~/.local/share/secy/vault.pkv .
+.IR ~/.local/share/secy/vault.pkv.passkey .
 .TP
 .BI \-password-vault " PATH"
-Path to the encrypted password vault file in broker mode.
+Path to the encrypted password vault file (Secret Service and broker mode).
 .TP
 .BI \-unlock " MODE"
 Unlock mode used when creating a new vault.
@@ -198,6 +198,9 @@ Approve FIDO2 requests without prompting (testing only; daemon scope only).
 .B \-v
 Log every CTAPHID frame.
 .TP
+.B \-secrets
+Expose the password vault over \fBorg.freedesktop.secrets\fR on the session D-Bus (default true).
+.TP
 .B \-broker
 Enable the Unix socket broker on \fI/run/secy/secy.sock\fR.
 .TP
@@ -208,7 +211,7 @@ Unix socket path for broker mode (implies \fB\-broker\fR).
 Login username authorized via \fBSO_PEERCRED\fR and verified via \fBfprintd\fR.
 .TP
 .B \-no-uhid
-Run broker mode without opening \fI/dev/uhid\fR.
+Run Secret Service or broker mode without opening \fI/dev/uhid\fR.
 .TP
 .B \-version
 Legacy alias for \fBsecy version\fR.
@@ -217,10 +220,10 @@ Legacy alias for \fBsecy version\fR.
 Print usage help and exit.
 .SH FILES
 .TP
-.I $XDG_DATA_HOME/secy/vault.pkv
+.I $XDG_DATA_HOME/secy/vault.pkv.passkey
 Default passkey vault (and \fI.tpm\fR sibling when TPM-bound).
 .TP
-.I $XDG_DATA_HOME/secy/vault.pkv.passwords
+.I $XDG_DATA_HOME/secy/vault.pkv.password
 Default password vault (and \fI.tpm\fR sibling when TPM-bound).
 .TP
 .I /dev/uhid

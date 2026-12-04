@@ -1,9 +1,9 @@
 # secy
 
-TPM-backed FIDO2 passkey authenticator and encrypted password manager for Linux.
-`secy serve` registers a virtual USB FIDO2 HID device (`/dev/uhid`), so browsers discover it like a hardware security key without extensions.
+TPM-backed FIDO2 passkey authenticator, Freedesktop Secret Service (`org.freedesktop.secrets`), and encrypted password manager for Linux.
+`secy serve` registers a virtual USB FIDO2 HID device (`/dev/uhid`) and serves `org.freedesktop.secrets` on the session D-Bus from the same encrypted password vault used by the `secy password` CLI.
 
-Passkeys and passwords live in separate AES-256-GCM vaults sealed to the machine's TPM by default, managed through symmetric CLI groups (`secy password` and `secy passkey`) or the `secy serve --broker` Unix socket daemon.
+Passkeys and passwords live in separate AES-256-GCM vaults sealed to the machine's TPM by default, managed through symmetric CLI groups (`secy password` and `secy passkey`), `org.freedesktop.secrets` clients (`secret-tool`, browsers, desktop apps), or the `secy serve --broker` Unix socket daemon.
 
 ## Security levels
 
@@ -40,8 +40,8 @@ secy password backup --output passwords.backup
 secy password restore --input passwords.backup
 secy password rekey tpm+passphrase
 
-# Run FIDO2 authenticator + broker daemon
-secy serve --broker
+# Run FIDO2 authenticator + org.freedesktop.secrets daemon
+secy serve
 ```
 
 Options precede positional arguments. Run `secy help`, `secy password --help`, `secy passkey --help`, or `secy serve --help` for full flags.

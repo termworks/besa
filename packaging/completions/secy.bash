@@ -18,10 +18,10 @@ _secy() {
 
 	local cred_opts="--vault --socket --local --unlock --level --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --json --replace --yes --all --mlock --mlock=false --help"
 	local pw_add_opts="$cred_opts --username --url --password-fd"
-	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -default-level -mlock -mlock=false -auto-approve -passphrase-fd -v -broker -broker-socket -broker-user -no-uhid -h"
+	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -default-level -mlock -mlock=false -auto-approve -passphrase-fd -v -secrets -secrets=false -broker -broker-socket -broker-user -no-uhid -h"
 	local opts="-vault -password-vault -unlock -rekey -uv -uv-strict -consent -uv-grace -default-level
 		-mlock -mlock=false -list -forget -auto-approve
-		-passphrase-fd -new-passphrase-fd -tpm-selftest -v -broker -broker-socket -broker-user -no-uhid -version -h"
+		-passphrase-fd -new-passphrase-fd -tpm-selftest -v -secrets -secrets=false -broker -broker-socket -broker-user -no-uhid -version -h"
 
 	case "$prev" in
 	-vault|--vault|--input|--output|--backup)

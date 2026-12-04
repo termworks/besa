@@ -6,53 +6,67 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/termworks/secy/src/pkg/auth"
 	"github.com/termworks/secy/src/pkg/fido"
 	"github.com/termworks/secy/src/pkg/harden"
+	"github.com/termworks/secy/src/pkg/secrets"
 	"github.com/termworks/secy/src/pkg/tpm"
 	"github.com/termworks/secy/src/pkg/ui"
 	"github.com/termworks/secy/src/pkg/vault"
 )
 
 type serveOptions struct {
-	vaultPath     string
-	passwordVault string
-	unlock        string
-	uv            string
-	uvStrict      bool
-	consent       string
-	uvGrace       time.Duration
-	defaultLevel  int
-	mlock         bool
-	autoApprove   bool
-	passFD        int
-	verbose       bool
-	broker        bool
-	brokerSocket  string
-	brokerUser    string
-	noUHID        bool
+	vaultPath       string
+	passwordVault   string
+	unlock          string
+	uv              string
+	uvStrict        bool
+	consent         string
+	uvGrace         time.Duration
+	defaultLevel    int
+	mlock           bool
+	autoApprove     bool
+	passFD          int
+	verbose         bool
+	secrets         bool
+	secretsExplicit bool
+	broker          bool
+	brokerSocket    string
+	brokerUser      string
+	noUHID          bool
 }
 
 func bindServeFlags(fs *flag.FlagSet, opts *serveOptions) {
 	fs.StringVar(&opts.vaultPath, "vault", vault.DefaultPath(), "path to the encrypted passkey vault file")
-	fs.StringVar(&opts.passwordVault, "password-vault", "", "path to the encrypted password vault file (broker mode)")
+	fs.StringVar(&opts.passwordVault, "password-vault", "", "path to the encrypted password vault file (Secret Service and broker mode)")
 	fs.StringVar(&opts.unlock, "unlock", "tpm", "unlock mode for a NEW vault: tpm (default), passphrase, or tpm+passphrase")
 	fs.StringVar(&opts.uv, "uv", "polkit", "user verification: polkit (PAM: gaze/fprintd/unix), fingerprint, or prompt")
 	fs.BoolVar(&opts.uvStrict, "uv-strict", false, "deny when the verifier is unusable instead of falling back to the prompt")
 	fs.StringVar(&opts.consent, "consent", "pam", "how to take consent: pam (Polkit/PAM), fingerprint (touch only), or prompt")
 	fs.DurationVar(&opts.uvGrace, "uv-grace", 5*time.Second, "reuse a recent scan for repeat requests from the SAME site (0 disables)")
-	fs.IntVar(&opts.defaultLevel, "default-level", 0, "default security level for browser-registered passkeys (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)")
+	fs.IntVar(&opts.defaultLevel, "default-level", 0, "default security level for browser-registered passkeys and new Secret Service items (0=TPM, 1=TPM+PAM, 2=TPM+PAM+phrase)")
 	fs.BoolVar(&opts.mlock, "mlock", true, "lock memory so keys cannot be written to swap")
 	fs.BoolVar(&opts.autoApprove, "auto-approve", false, "approve every request without prompting (testing only)")
 	fs.IntVar(&opts.passFD, "passphrase-fd", -1, "read the vault passphrase from this file descriptor")
 	fs.BoolVar(&opts.verbose, "v", false, "log every CTAPHID frame")
+	fs.BoolVar(&opts.secrets, "secrets", true, "expose password vault over org.freedesktop.secrets on the session D-Bus")
 	fs.BoolVar(&opts.broker, "broker", false, "enable the Unix socket broker on /run/secy/secy.sock")
 	fs.StringVar(&opts.brokerSocket, "broker-socket", "", "Unix socket path for broker mode (implies -broker)")
 	fs.StringVar(&opts.brokerUser, "broker-user", "", "login username authorized for broker SO_PEERCRED and PAM/Polkit")
-	fs.BoolVar(&opts.noUHID, "no-uhid", false, "run broker without opening /dev/uhid (requires -broker)")
+	fs.BoolVar(&opts.noUHID, "no-uhid", false, "run Secret Service or broker without opening /dev/uhid")
+}
+
+func markServeFlags(fs *flag.FlagSet, opts *serveOptions) {
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "secrets" {
+			opts.secretsExplicit = true
+		}
+	})
 }
 
 func runServeCommand(args []string, svc *credentialService) error {
@@ -76,6 +90,7 @@ func runServeCommand(args []string, svc *credentialService) error {
 	if fs.NArg() > 0 {
 		return usageError{fmt.Errorf("unexpected positional argument %q for serve", fs.Arg(0))}
 	}
+	markServeFlags(fs, &opts)
 	return runServe(opts, svc)
 }
 
@@ -137,14 +152,107 @@ func loadDaemonVault(opts serveOptions, svc *credentialService) (*vault.Vault, e
 	return v, nil
 }
 
+func loadDaemonPasswordVault(path string, opts serveOptions, svc *credentialService) (*vault.Vault, error) {
+	canonical, err := vault.CanonicalPath(path)
+	if err != nil {
+		return nil, err
+	}
+	_, statErr := os.Stat(canonical)
+	isNew := errors.Is(statErr, os.ErrNotExist)
+
+	mode := vault.ModePassphrase
+	if isNew {
+		m, err := vault.ParseUnlockMode(opts.unlock)
+		if err != nil {
+			return nil, err
+		}
+		mode = m
+	} else if statErr != nil {
+		return nil, statErr
+	} else {
+		m, err := vault.ReadHeader(canonical)
+		if err != nil {
+			return nil, err
+		}
+		mode = m
+	}
+
+	if mode.NeedsTPM() {
+		if err := tpm.Available(); err != nil {
+			return nil, err
+		}
+	}
+
+	var passphrase []byte
+	if mode.NeedsPassphrase() {
+		p, err := svc.readPassphrase(opts.passFD, isNew, "")
+		if err != nil {
+			return nil, err
+		}
+		defer harden.Zero(p)
+		passphrase = p
+	}
+
+	if isNew {
+		v, err := vault.CreateTyped(canonical, vault.KindPassword, mode, passphrase)
+		if err != nil {
+			return nil, err
+		}
+		logf("created a new password vault at %s (unlock: %s)", canonical, mode)
+		return v, nil
+	}
+
+	v, err := vault.OpenTyped(canonical, vault.KindPassword, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	logf("unlocked %s (unlock: %s, %d password(s))", canonical, v.Mode(), v.Count())
+	return v, nil
+}
+
+func startSecretService(passwordVault string, opts serveOptions, verifier auth.Verifier, svc *credentialService) (*secrets.Server, *vault.Vault, error) {
+	if !opts.secrets {
+		return nil, nil, nil
+	}
+	if !opts.secretsExplicit && os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" && os.Getenv("XDG_RUNTIME_DIR") == "" {
+		logf("Secret Service skipped (no session D-Bus environment)")
+		return nil, nil, nil
+	}
+
+	pwVault, err := loadDaemonPasswordVault(passwordVault, opts, svc)
+	if err != nil {
+		if opts.secretsExplicit {
+			return nil, nil, fmt.Errorf("opening password vault for Secret Service: %w", err)
+		}
+		logf("Secret Service unavailable (%v); continuing without %s", err, secrets.BusName)
+		return nil, nil, nil
+	}
+
+	srv, err := secrets.Start(secrets.Config{
+		Vault:        pwVault,
+		Verifier:     verifier,
+		DefaultLevel: uint8(opts.defaultLevel),
+		Logf:         logf,
+	})
+	if err != nil {
+		pwVault.Close()
+		if opts.secretsExplicit {
+			return nil, nil, err
+		}
+		logf("Secret Service unavailable (%v); continuing without %s", err, secrets.BusName)
+		return nil, nil, nil
+	}
+	return srv, pwVault, nil
+}
+
 func runServe(opts serveOptions, svc *credentialService) error {
 	verbose = opts.verbose
 	logf("%s", versionLine())
 	harden.Process(opts.mlock, logf)
 
 	brokerEnabled := opts.broker || opts.brokerSocket != ""
-	if opts.noUHID && !brokerEnabled {
-		return errors.New("-no-uhid requires -broker or -broker-socket")
+	if opts.noUHID && !brokerEnabled && !opts.secrets {
+		return errors.New("-no-uhid requires -broker, -broker-socket, or -secrets")
 	}
 	if opts.defaultLevel < 0 || opts.defaultLevel > 2 {
 		return fmt.Errorf("invalid -default-level %d (want 0, 1, or 2)", opts.defaultLevel)
@@ -158,7 +266,11 @@ func runServe(opts serveOptions, svc *credentialService) error {
 	passwordVault := opts.passwordVault
 	if passwordVault == "" {
 		if opts.vaultPath != vault.DefaultPath() {
-			passwordVault = opts.vaultPath + ".passwords"
+			if strings.HasSuffix(opts.vaultPath, ".passkey") {
+				passwordVault = strings.TrimSuffix(opts.vaultPath, ".passkey") + ".password"
+			} else {
+				passwordVault = opts.vaultPath + ".password"
+			}
 		} else {
 			passwordVault = vault.DefaultPasswordPath()
 		}
@@ -222,13 +334,36 @@ func runServe(opts serveOptions, svc *credentialService) error {
 		defer broker.close()
 	}
 
+	secretsSrv, pwVault, err := startSecretService(passwordVault, opts, verifier, svc)
+	if err != nil {
+		return err
+	}
+	if secretsSrv != nil {
+		defer secretsSrv.Close()
+	}
+	if pwVault != nil {
+		defer pwVault.Close()
+	}
+
 	if opts.noUHID {
-		logf("broker active without /dev/uhid (user=%s, uv=%s, passkey=%s, password=%s)", targetUser, opts.uv, opts.vaultPath, passwordVault)
+		if broker == nil && secretsSrv == nil {
+			return errors.New("-no-uhid has no active broker or Secret Service")
+		}
+		logf("daemon active without /dev/uhid (user=%s, uv=%s, broker=%v, secrets=%v, passkey=%s, password=%s)",
+			targetUser, opts.uv, broker != nil, secretsSrv != nil, opts.vaultPath, passwordVault)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
 		logf("shutting down")
-		broker.close()
+		if secretsSrv != nil {
+			secretsSrv.Close()
+		}
+		if pwVault != nil {
+			pwVault.Close()
+		}
+		if broker != nil {
+			broker.close()
+		}
 		return nil
 	}
 
@@ -297,12 +432,21 @@ func runServe(opts serveOptions, svc *credentialService) error {
 		return err
 	}
 
+	var shutdownOnce sync.Once
 	shutdown := func() {
-		if broker != nil {
-			broker.close()
-		}
-		_ = dev.Destroy()
-		_ = dev.Close()
+		shutdownOnce.Do(func() {
+			if secretsSrv != nil {
+				secretsSrv.Close()
+			}
+			if pwVault != nil {
+				pwVault.Close()
+			}
+			if broker != nil {
+				broker.close()
+			}
+			_ = dev.Destroy()
+			_ = dev.Close()
+		})
 	}
 	defer shutdown()
 

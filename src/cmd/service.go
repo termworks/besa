@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"time"
 
 	"golang.org/x/term"
 
@@ -109,9 +108,7 @@ func newDefaultCredentialService() *credentialService {
 		},
 	}
 	svc.openAuth = func() (auth.Verifier, error) {
-		return auth.NewPolkitVerifierForProcess(uint32(os.Getpid()), uint32(os.Geteuid()), func(format string, args ...any) {
-			fmt.Fprintf(svc.stderr, "%s  %s\n", time.Now().Format("15:04:05.000"), fmt.Sprintf(format, args...))
-		}), nil
+		return auth.NewPolkitVerifierForProcess(uint32(os.Getpid()), uint32(os.Geteuid()), nil), nil
 	}
 	return svc
 }
@@ -124,9 +121,7 @@ func (s *credentialService) harden(mlock bool) {
 	if s.skipHarden {
 		return
 	}
-	harden.Process(mlock, func(format string, args ...any) {
-		fmt.Fprintf(s.stderr, "%s  %s\n", time.Now().Format("15:04:05.000"), fmt.Sprintf(format, args...))
-	})
+	harden.Process(mlock, nil)
 }
 
 func (s *credentialService) requireAuth(reason string) error {

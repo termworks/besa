@@ -65,6 +65,7 @@ complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o passph
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o new-passphrase-fd -x -a "0" -d "Read the new passphrase for -rekey from this fd"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o tpm-selftest -d "Seal and unseal a test secret, then exit"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o v -d "Log every CTAPHID frame"
+complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o secrets -d "Expose password vault over org.freedesktop.secrets (default true)"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o broker -d "Enable Unix socket broker on /run/secy/secy.sock"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o broker-socket -r -d "Unix socket path for broker mode"
 complete -c secy -n "not __fish_seen_subcommand_from password passkey" -o broker-user -x -d "Login user authorized for broker SO_PEERCRED and fprintd"

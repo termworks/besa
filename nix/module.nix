@@ -25,13 +25,13 @@ in
 
     passkeyVault = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/secy/vault.pkv";
+      default = "/var/lib/secy/vault.pkv.passkey";
       description = "Passkey vault path under /var/lib/secy.";
     };
 
     passwordVault = lib.mkOption {
       type = lib.types.str;
-      default = "/var/lib/secy/vault.pkv.passwords";
+      default = "/var/lib/secy/vault.pkv.password";
       description = "Password vault path under /var/lib/secy.";
     };
 
