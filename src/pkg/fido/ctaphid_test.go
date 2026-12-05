@@ -2,23 +2,33 @@ package fido
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/termworks/besa/src/pkg/vault"
 )
 
 type recordingHID struct {
+	mu   sync.Mutex
 	sent [][]byte
 }
 
 func (r *recordingHID) SendInput(report []byte) error {
+	r.mu.Lock()
 	r.sent = append(r.sent, bytes.Clone(report))
+	r.mu.Unlock()
 	return nil
 }
 
 func (r *recordingHID) take() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	out := r.sent
 	r.sent = nil
 	return out
@@ -556,4 +566,161 @@ func TestCTAPHIDReplyOverMaxMessageSize(t *testing.T) {
 		t.Fatalf("wrote %d packets, want a single error frame", len(frames))
 	}
 	expectError(t, frames, testCID, errOther)
+}
+
+type blockingApprover struct {
+	prompted  chan string
+	cancelled chan struct{}
+	click     chan string
+}
+
+func newBlockingApprover() *blockingApprover {
+	return &blockingApprover{
+		prompted:  make(chan string, 4),
+		cancelled: make(chan struct{}, 4),
+		click:     make(chan string, 4),
+	}
+}
+
+func (b *blockingApprover) Confirm(title string, choices []string) (string, error) {
+	return b.ConfirmContext(context.Background(), title, choices)
+}
+
+func (b *blockingApprover) ConfirmContext(ctx context.Context, title string, _ []string) (string, error) {
+	b.prompted <- title
+	select {
+	case <-ctx.Done():
+		b.cancelled <- struct{}{}
+		return "", ctx.Err()
+	case c := <-b.click:
+		if ctx.Err() != nil {
+			b.cancelled <- struct{}{}
+			return "", ctx.Err()
+		}
+		return c, nil
+	}
+}
+
+func TestCTAPHIDCancelDismissesSelectionProbeAndSameSessionWorksAfter(t *testing.T) {
+	besaCred := testCred(t, "cccccccccccccccc", "site.in.besa", "alice", time.Now())
+	v := testVaultWith(t, besaCred)
+	ap := newBlockingApprover()
+	auth := &Authenticator{
+		Vault:    v,
+		Approver: ap,
+		Logf:     func(string, ...any) {},
+	}
+
+	rec := &recordingHID{}
+	h := NewCtapHIDContext(rec, auth.HandleContext, func(string, ...any) {})
+
+	probeBody, err := MarshalCBOR(makeCredentialRequest{
+		ClientDataHash: bytes.Repeat([]byte{0}, 32),
+		RP:             vault.RPEntity{ID: "make.me.blink", Name: "make.me.blink"},
+		User:           vault.UserEntity{ID: []byte{0}, Name: "make.me.blink"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := append([]byte{CtapMakeCredential}, probeBody...)
+
+	// 1. Cloudflare flow: Zen probes Besa; user touches YubiKey -> Zen sends CTAPHID_CANCEL.
+	feed(h, hostFrames(testCID, cmdCBOR, probe)...)
+	select {
+	case title := <-ap.prompted:
+		if title != "Use Besa for this site?" {
+			t.Fatalf("prompt title = %q", title)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("selection probe did not trigger Use Besa prompt")
+	}
+
+	feed(h, hostFrames(testCID, cmdCancel, nil)...)
+	select {
+	case <-ap.cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("CTAPHID_CANCEL did not immediately cancel pending prompt")
+	}
+	// Late click must be discarded.
+	ap.click <- "Use Besa"
+	h.Wait()
+
+	reply := collectReply(t, rec.take())
+	if reply.cmd != cmdCBOR || !bytes.Equal(reply.payload, []byte{StatusKeepaliveCancel}) {
+		t.Fatalf("cancelled selection reply = (cmd=0x%02x payload=%x), want KEEPALIVE_CANCEL (0x2d)", reply.cmd, reply.payload)
+	}
+	if len(v.List()) != 1 {
+		t.Fatalf("selection probe mutated vault credentials: count=%d", len(v.List()))
+	}
+	// Drain the buffered late click so scenario 2 starts clean.
+	select {
+	case <-ap.click:
+	default:
+	}
+
+	// 2. Same session without restart: user clicks "Use Besa" and signs into site.in.besa.
+	feed(h, hostFrames(testCID, cmdCBOR, probe)...)
+	<-ap.prompted
+	ap.click <- "Use Besa"
+	h.Wait()
+
+	selReply := collectReply(t, rec.take())
+	if selReply.cmd != cmdCBOR || !bytes.Equal(selReply.payload, []byte{StatusUnsupportedAlgo}) {
+		t.Fatalf("accepted FIDO 2.0 probe reply = %x, want UNSUPPORTED_ALGO (0x26)", selReply.payload)
+	}
+	if len(v.List()) != 1 {
+		t.Fatalf("accepted selection probe created a passkey: count=%d", len(v.List()))
+	}
+
+	assertPayload := append([]byte{CtapGetAssertion}, encodeGetAssertion(t, "site.in.besa")...)
+	feed(h, hostFrames(testCID, cmdCBOR, assertPayload)...)
+	<-ap.prompted
+	ap.click <- "Sign in"
+	h.Wait()
+
+	assertReply := collectReply(t, rec.take())
+	resp := decodeAssertion(t, assertReply.payload)
+	if !bytes.Equal(resp.Credential.ID, besaCred.ID) {
+		t.Fatalf("signed credential = %x, want %x", resp.Credential.ID, besaCred.ID)
+	}
+}
+
+func TestCTAPHIDChannelBusyWhileTransactionActive(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rec := &recordingHID{}
+	h := NewCtapHIDContext(rec, func(ctx context.Context, payload []byte) []byte {
+		if payload[0] == CtapSelection {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return []byte{StatusKeepaliveCancel}
+			case <-release:
+				return []byte{StatusOK}
+			}
+		}
+		return []byte{StatusOK}
+	}, func(string, ...any) {})
+
+	cidA := uint32(0x11111111)
+	cidB := uint32(0x22222222)
+	feed(h, hostFrames(cidA, cmdCBOR, []byte{CtapSelection})...)
+	<-started
+
+	feed(h, hostFrames(cidB, cmdCBOR, []byte{CtapGetInfo})...)
+	expectError(t, rec.take(), cidB, errChannelBusy)
+
+	feed(h, hostFrames(cidA, cmdCancel, nil)...)
+	h.Wait()
+	reply := collectReply(t, rec.take())
+	if reply.cid != cidA || !bytes.Equal(reply.payload, []byte{StatusKeepaliveCancel}) {
+		t.Fatalf("cidA cancel reply = (%08x, %x)", reply.cid, reply.payload)
+	}
+
+	feed(h, hostFrames(cidB, cmdCBOR, []byte{CtapGetInfo})...)
+	h.Wait()
+	okReply := collectReply(t, rec.take())
+	if okReply.cid != cidB || !bytes.Equal(okReply.payload, []byte{StatusOK}) {
+		t.Fatalf("cidB reply after cancel = (%08x, %x)", okReply.cid, okReply.payload)
+	}
 }

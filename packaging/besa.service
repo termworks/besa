@@ -1,9 +1,8 @@
 [Unit]
 Description=Besa (virtual FIDO2 authenticator)
 Documentation=man:besa(1)
-# Bound to the graphical session because approval prompts need Wayland.
-# uwsm exports WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE into the user
-# manager, so omarchy-menu-select and notify-send work from here.
+# Bound to the user graphical session for org.freedesktop.Notifications
+# approval prompts and org.freedesktop.secrets on the session D-Bus.
 After=graphical-session.target
 PartOf=graphical-session.target
 # Do not restart forever if the vault simply cannot be unlocked.

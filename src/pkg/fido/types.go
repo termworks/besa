@@ -27,10 +27,13 @@ const (
 	StatusCredentialExcluded = 0x19
 	StatusUnsupportedAlgo    = 0x26
 	StatusOperationDenied    = 0x27
+	StatusUnsupportedOption  = 0x2B
+	StatusKeepaliveCancel    = 0x2D
 	StatusNoCredentials      = 0x2E
 	StatusUserActionTimeout  = 0x2F
 	StatusNotAllowed         = 0x30
-	StatusUnsupportedOption  = 0x2B
+	StatusPinInvalid         = 0x31
+	StatusPinNotSet          = 0x35
 	StatusOther              = 0x7F
 
 	algES256 = -7
@@ -49,7 +52,7 @@ type makeCredentialRequest struct {
 	ExcludeList      []vault.CredentialDescriptor `cbor:"5,keyasint,omitempty"`
 	Extensions       map[string]any               `cbor:"6,keyasint,omitempty"`
 	Options          map[string]bool              `cbor:"7,keyasint,omitempty"`
-	PinUvAuthParam   []byte                       `cbor:"8,keyasint,omitempty"`
+	PinUvAuthParam   *[]byte                      `cbor:"8,keyasint,omitempty"`
 	PinUvAuthProto   uint                         `cbor:"9,keyasint,omitempty"`
 }
 
