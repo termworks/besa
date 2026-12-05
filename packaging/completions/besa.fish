@@ -3,7 +3,7 @@
 
 complete -c besa -f
 
-set -l top_cmds password pw passkey pk serve tpm-selftest version help
+set -l top_cmds password pw passkey pk serve sync tpm-selftest version help
 set -l cred_actions init add insert list ls get delete rm find search grep mv move rename level recipients enroll merge rekey backup restore export import
 set -l pw_actions $cred_actions show edit generate gen cp copy
 
@@ -13,6 +13,7 @@ complete -c besa -n "not __fish_seen_subcommand_from $top_cmds" -a pw -d "Alias 
 complete -c besa -n "not __fish_seen_subcommand_from $top_cmds" -a passkey -d "Manage encrypted passkeys"
 complete -c besa -n "not __fish_seen_subcommand_from $top_cmds" -a pk -d "Alias for passkey"
 complete -c besa -n "not __fish_seen_subcommand_from $top_cmds" -a serve -d "Run the virtual FIDO2 authenticator daemon"
+complete -c besa -n "not __fish_seen_subcommand_from $top_cmds" -a sync -d "Synchronize encrypted vaults across machines over git"
 complete -c besa -n "not __fish_seen_subcommand_from $top_cmds" -a tpm-selftest -d "Seal and unseal a test secret, then exit"
 complete -c besa -n "not __fish_seen_subcommand_from $top_cmds" -a version -d "Print version, commit hash and commit date"
 complete -c besa -n "not __fish_seen_subcommand_from $top_cmds" -a help -d "Show usage help"

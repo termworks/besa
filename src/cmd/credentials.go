@@ -974,6 +974,7 @@ func printRootHelp(w io.Writer) {
 	fmt.Fprintln(w, "  besa password|pw <action> [OPTIONS] [ARGS]")
 	fmt.Fprintln(w, "  besa passkey|pk  <action> [OPTIONS] [ARGS]")
 	fmt.Fprintln(w, "  besa serve       [DAEMON FLAGS]")
+	fmt.Fprintln(w, "  besa sync        [SYNC FLAGS]")
 	fmt.Fprintln(w, "  besa tpm-selftest")
 	fmt.Fprintln(w, "  besa version")
 	fmt.Fprintln(w, "  besa help")

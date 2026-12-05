@@ -25,10 +25,11 @@ Set per entry with `--level` on `add`/`generate`/`edit` or change anytime with `
 besa pw init --unlock age --recipient age1tagpq1...
 besa pk init --unlock age --recipient age1tagpq1...
 
-# Enroll a second PC (one YubiKey tap adds its L0+L1 PQ TPM keys)
+# Enroll a second PC (one YubiKey tap adds its L0+L1 PQ TPM keys) and sync over git
 besa pw enroll --identity ~/.local/share/besa/identity.txt
 besa pw recipients                                    # inspect recipients & PQ audit
-besa pw merge /path/to/other/vault.pkv.password       # per-entry merge by UpdatedAt
+besa sync                                             # fetch, merge diverged vaults in RAM, commit, push
+besa pw merge /path/to/other/vault.pkv.password       # manual per-entry merge by UpdatedAt + tombstones
 
 # Passwords (gopass-style paths & multi-line docs: line 1 = password, lines 2+ = key: value / notes)
 besa pw add api/openai                                # level 0 (TPM only)

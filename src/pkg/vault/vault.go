@@ -12,11 +12,13 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -151,9 +153,16 @@ type RecipientRecord struct {
 	AddedAt   time.Time `json:"added_at"`
 }
 
+// Tombstone records a deleted entry so multi-machine merges propagate deletions.
+type Tombstone struct {
+	Key       string    `json:"key"`
+	DeletedAt time.Time `json:"deleted_at"`
+}
+
 type vaultContents struct {
 	Recipients  []RecipientRecord  `json:"recipients,omitempty"`
 	Credentials []StoredCredential `json:"credentials"`
+	Tombstones  []Tombstone        `json:"tombstones,omitempty"`
 }
 
 // PasswordRecord holds one password entry inside the password vault.
@@ -175,6 +184,7 @@ type passwordVaultContents struct {
 	Purpose    string            `json:"purpose"`
 	Recipients []RecipientRecord `json:"recipients,omitempty"`
 	Entries    []PasswordRecord  `json:"entries"`
+	Tombstones []Tombstone       `json:"tombstones,omitempty"`
 }
 
 // Vault manages an encrypted passkey or password file on disk.
@@ -1061,6 +1071,11 @@ func (v *Vault) AddCredentialWithLevel(rp RPEntity, user UserEntity, exclude []C
 		for i := range v.contents.Credentials {
 			c := &v.contents.Credentials[i]
 			if c.RPID == rp.ID && bytes.Equal(c.UserID, user.ID) {
+				oldID := hex.EncodeToString(c.ID)
+				newID := hex.EncodeToString(storedCred.ID)
+				if oldID != newID {
+					v.contents.Tombstones = upsertTombstone(v.contents.Tombstones, oldID, storedCred.CreatedAt)
+				}
 				v.contents.Credentials[i] = storedCred
 				replaced = true
 				break
@@ -1069,6 +1084,7 @@ func (v *Vault) AddCredentialWithLevel(rp RPEntity, user UserEntity, exclude []C
 		if !replaced {
 			v.contents.Credentials = append(v.contents.Credentials, storedCred)
 		}
+		v.contents.Tombstones = clearTombstone(v.contents.Tombstones, hex.EncodeToString(storedCred.ID))
 		return v.saveLocked()
 	})
 	if err != nil || excluded {
@@ -1287,6 +1303,10 @@ func (v *Vault) Remove(pred func(StoredCredential) bool) ([]StoredCredential, er
 		if len(gone) == 0 {
 			return nil
 		}
+		now := time.Now().UTC()
+		for _, c := range gone {
+			v.contents.Tombstones = upsertTombstone(v.contents.Tombstones, hex.EncodeToString(c.ID), now)
+		}
 		v.contents.Credentials = kept
 		return v.saveLocked()
 	})
@@ -1347,6 +1367,59 @@ func (v *Vault) MaxLevel() uint8 {
 		v.mu.Unlock()
 	}
 	return maxL
+}
+
+// Tombstones returns a cloned copy of recorded deletion tombstones refreshed from disk.
+func (v *Vault) Tombstones() ([]Tombstone, error) {
+	var out []Tombstone
+	err := v.WithExclusiveTx(func() error {
+		var src []Tombstone
+		if v.kind == KindPassword {
+			src = v.passwords.Tombstones
+		} else {
+			src = v.contents.Tombstones
+		}
+		out = make([]Tombstone, len(src))
+		copy(out, src)
+		return nil
+	})
+	return out, err
+}
+
+func upsertTombstone(list []Tombstone, key string, at time.Time) []Tombstone {
+	if key == "" {
+		return list
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	for i := range list {
+		if list[i].Key == key {
+			if at.After(list[i].DeletedAt) {
+				list[i].DeletedAt = at
+			}
+			return list
+		}
+	}
+	list = append(list, Tombstone{Key: key, DeletedAt: at})
+	sort.Slice(list, func(i, j int) bool { return list[i].Key < list[j].Key })
+	return list
+}
+
+func clearTombstone(list []Tombstone, key string) []Tombstone {
+	if len(list) == 0 || key == "" {
+		return list
+	}
+	out := list[:0]
+	for _, t := range list {
+		if t.Key != key {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func cloneCredential(c StoredCredential) StoredCredential {

@@ -189,6 +189,8 @@ func runCLI(args []string, svc *credentialService) int {
 			return finishCLI(svc.stderr, runCredentialCommand(svc, vault.KindPasskey, args[1:]))
 		case "serve":
 			return finishCLI(svc.stderr, runServeCommand(args[1:], svc))
+		case "sync":
+			return finishCLI(svc.stderr, runSyncCommand(args[1:], svc))
 		case "tpm-selftest":
 			if len(args) > 1 {
 				if isHelpArg(args[1]) {

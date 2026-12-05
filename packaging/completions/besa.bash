@@ -10,7 +10,7 @@ _besa() {
 	cmd="${COMP_WORDS[1]:-}"
 	sub="${COMP_WORDS[2]:-}"
 
-	local top="password pw passkey pk serve tpm-selftest version help"
+	local top="password pw passkey pk serve sync tpm-selftest version help"
 	local actions="init add insert list ls get delete rm find search grep mv move rename level recipients enroll merge rekey backup restore export import"
 	local pw_actions="$actions show edit generate gen cp copy"
 	local modes="passphrase tpm tpm+passphrase age"
@@ -20,6 +20,7 @@ _besa() {
 	local cred_opts="--vault --socket --local --unlock --level --recipient --identity --recover --no-recovery --pcr --role --label --no-tpm --passphrase-fd --new-passphrase-fd --entry-passphrase-fd --input --output --backup --table --flat --json --replace --yes --all --mlock --mlock=false --help"
 	local pw_opts="$cred_opts --username --url --password-fd --multiline --file --full --only --field --clip --length --no-symbols"
 	local serve_opts="-vault -password-vault -unlock -uv -uv-strict -consent -uv-grace -default-level -mlock -mlock=false -auto-approve -passphrase-fd -v -secrets -secrets=false -broker -broker-socket -broker-user -no-uhid -h"
+	local sync_opts="--dir --remote --branch --identity --message --pull-only --no-push --dry-run --mlock --mlock=false --help"
 	local opts="-vault -password-vault -unlock -rekey -uv -uv-strict -consent -uv-grace -default-level
 		-mlock -mlock=false -list -forget -auto-approve
 		-passphrase-fd -new-passphrase-fd -tpm-selftest -v -secrets -secrets=false -broker -broker-socket -broker-user -no-uhid -version -h"
@@ -86,6 +87,10 @@ _besa() {
 		;;
 	serve)
 		mapfile -t COMPREPLY < <(compgen -W "$serve_opts" -- "$cur")
+		return
+		;;
+	sync)
+		mapfile -t COMPREPLY < <(compgen -W "$sync_opts" -- "$cur")
 		return
 		;;
 	esac

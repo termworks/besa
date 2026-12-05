@@ -2,10 +2,12 @@ package vault
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -778,14 +780,15 @@ func upsertRecipient(recs []RecipientRecord, add RecipientRecord) []RecipientRec
 	return out
 }
 
-// MergeStats summarizes records added and updated by MergeFrom.
+// MergeStats summarizes records added, updated, deleted, and kept by a vault merge.
 type MergeStats struct {
 	Added   int
 	Updated int
+	Deleted int
 	Kept    int
 }
 
-// MergeFrom merges entries and recipients from another vault of the same kind into v.
+// MergeFrom merges entries, tombstones, and recipients from another vault of the same kind into v.
 func (v *Vault) MergeFrom(other *Vault) (MergeStats, error) {
 	var stats MergeStats
 	if other == nil {
@@ -795,71 +798,243 @@ func (v *Vault) MergeFrom(other *Vault) (MergeStats, error) {
 		return stats, fmt.Errorf("cannot merge %s vault into %s vault", other.kind, v.kind)
 	}
 
-	err := v.WithExclusiveTx(func() error {
-		otherRecs, _ := other.Recipients()
-		mergedRecs := append([]RecipientRecord(nil), v.recipientsSliceLocked()...)
-		for _, r := range otherRecs {
-			mergedRecs = upsertRecipient(mergedRecs, r)
+	otherRecs, _ := other.Recipients()
+	otherTombs, _ := other.Tombstones()
+	var (
+		otherEntries []PasswordRecord
+		otherCreds   []StoredCredential
+	)
+	if v.kind == KindPassword {
+		var err error
+		otherEntries, err = other.ListPasswords()
+		if err != nil {
+			return stats, err
 		}
+	} else {
+		otherCreds = other.List()
+	}
+
+	err := v.WithExclusiveTx(func() error {
 		if v.mode == ModeAge {
+			mergedRecs := append([]RecipientRecord(nil), v.recipientsSliceLocked()...)
+			for _, r := range otherRecs {
+				mergedRecs = upsertRecipient(mergedRecs, r)
+			}
 			v.setRecipientsSliceLocked(mergedRecs)
 		}
+		stats = mergePayloads(v.kind, &v.contents, &v.passwords, otherEntries, otherCreds, otherTombs)
+		return v.saveLocked()
+	})
+	return stats, err
+}
 
-		if v.kind == KindPassword {
-			otherEntries, err := other.ListPasswords()
-			if err != nil {
-				return err
-			}
-			idxByName := map[string]int{}
-			for i, e := range v.passwords.Entries {
-				idxByName[e.Name] = i
-			}
-			for _, oe := range otherEntries {
-				if idx, exists := idxByName[oe.Name]; !exists {
-					v.passwords.Entries = append(v.passwords.Entries, clonePasswordRecord(oe))
-					idxByName[oe.Name] = len(v.passwords.Entries) - 1
-					stats.Added++
-				} else if oe.UpdatedAt.After(v.passwords.Entries[idx].UpdatedAt) {
-					v.passwords.Entries[idx] = clonePasswordRecord(oe)
-					stats.Updated++
-				} else {
-					stats.Kept++
-				}
-			}
-			return v.saveLocked()
+// MergeAgeBytes decrypts two ModeAge vault blobs in memory, merges entries, tombstones,
+// and recipients, and re-encrypts the merged vault for all combined recipients.
+func MergeAgeBytes(localRaw, remoteRaw []byte, kind Kind, ageDir string, extraIDs []age.Identity) ([]byte, MergeStats, error) {
+	var stats MergeStats
+	if !agevault.IsAgeFile(localRaw) || !agevault.IsAgeFile(remoteRaw) {
+		return nil, stats, errors.New("sync merge requires age-encrypted vaults on both sides")
+	}
+	ids := collectOuterIdentities(ageDir, extraIDs)
+	if len(ids) == 0 {
+		return nil, stats, errors.New("no age identities available (enroll this machine with `enroll` or pass --identity)")
+	}
+
+	localPlain, err := agevault.Decrypt(localRaw, ids...)
+	if err != nil {
+		return nil, stats, fmt.Errorf("unlocking local %s vault: %w", kind, err)
+	}
+	defer harden.Zero(localPlain)
+
+	remotePlain, err := agevault.Decrypt(remoteRaw, ids...)
+	if err != nil {
+		return nil, stats, fmt.Errorf("unlocking remote %s vault: %w", kind, err)
+	}
+	defer harden.Zero(remotePlain)
+
+	localVC, localPC, err := decodeTypedPayload(localPlain, kind)
+	if err != nil {
+		return nil, stats, fmt.Errorf("decoding local %s vault: %w", kind, err)
+	}
+	remoteVC, remotePC, err := decodeTypedPayload(remotePlain, kind)
+	if err != nil {
+		return nil, stats, fmt.Errorf("decoding remote %s vault: %w", kind, err)
+	}
+
+	v := &Vault{
+		kind:      kind,
+		mode:      ModeAge,
+		ageDir:    ageDir,
+		contents:  localVC,
+		passwords: localPC,
+	}
+	otherRecs := remoteVC.Recipients
+	otherTombs := remoteVC.Tombstones
+	if kind == KindPassword {
+		otherRecs = remotePC.Recipients
+		otherTombs = remotePC.Tombstones
+	}
+
+	mergedRecs := append([]RecipientRecord(nil), v.recipientsSliceLocked()...)
+	for _, r := range otherRecs {
+		mergedRecs = upsertRecipient(mergedRecs, r)
+	}
+	v.setRecipientsSliceLocked(mergedRecs)
+
+	stats = mergePayloads(kind, &v.contents, &v.passwords, remotePC.Entries, remoteVC.Credentials, otherTombs)
+
+	recs := v.outerRecipientStringsLocked()
+	if len(recs) == 0 {
+		return nil, stats, errors.New("merged vault has no outer age recipients")
+	}
+	plain, err := v.marshalPayloadLocked()
+	if err != nil {
+		return nil, stats, err
+	}
+	defer harden.Zero(plain)
+
+	out, err := agevault.Encrypt(plain, recs)
+	if err != nil {
+		return nil, stats, err
+	}
+	return out, stats, nil
+}
+
+func mergePayloads(
+	kind Kind,
+	localVC *vaultContents,
+	localPC *passwordVaultContents,
+	otherEntries []PasswordRecord,
+	otherCreds []StoredCredential,
+	otherTombs []Tombstone,
+) MergeStats {
+	var stats MergeStats
+	tombMap := map[string]time.Time{}
+	addTomb := func(t Tombstone) {
+		if t.Key == "" || t.DeletedAt.IsZero() {
+			return
 		}
+		if prev, ok := tombMap[t.Key]; !ok || t.DeletedAt.After(prev) {
+			tombMap[t.Key] = t.DeletedAt
+		}
+	}
 
-		otherCreds := other.List()
-		for _, oc := range otherCreds {
-			idx := -1
-			for i, c := range v.contents.Credentials {
-				if bytes.Equal(c.ID, oc.ID) {
-					idx = i
-					break
-				}
-			}
-			if idx < 0 {
-				v.contents.Credentials = append(v.contents.Credentials, cloneCredential(oc))
-				stats.Added++
+	if kind == KindPassword {
+		for _, t := range localPC.Tombstones {
+			addTomb(t)
+		}
+		for _, t := range otherTombs {
+			addTomb(t)
+		}
+		localHad := make(map[string]bool, len(localPC.Entries))
+		idxByName := make(map[string]int, len(localPC.Entries))
+		for i, e := range localPC.Entries {
+			localHad[e.Name] = true
+			idxByName[e.Name] = i
+		}
+		for _, oe := range otherEntries {
+			if tombAt, dead := tombMap[oe.Name]; dead && !oe.UpdatedAt.After(tombAt) {
 				continue
 			}
-			cur := &v.contents.Credentials[idx]
-			changed := false
-			if oc.SignCount > cur.SignCount {
-				cur.SignCount = oc.SignCount
-				changed = true
-			}
-			if cur.Group == "" && oc.Group != "" {
-				cur.Group = oc.Group
-				changed = true
-			}
-			if changed {
+			if idx, exists := idxByName[oe.Name]; !exists {
+				localPC.Entries = append(localPC.Entries, clonePasswordRecord(oe))
+				idxByName[oe.Name] = len(localPC.Entries) - 1
+				stats.Added++
+			} else if oe.UpdatedAt.After(localPC.Entries[idx].UpdatedAt) {
+				localPC.Entries[idx] = clonePasswordRecord(oe)
 				stats.Updated++
 			} else {
 				stats.Kept++
 			}
 		}
-		return v.saveLocked()
-	})
-	return stats, err
+		kept := make([]PasswordRecord, 0, len(localPC.Entries))
+		for _, e := range localPC.Entries {
+			if tombAt, dead := tombMap[e.Name]; dead {
+				if e.UpdatedAt.After(tombAt) {
+					delete(tombMap, e.Name)
+					kept = append(kept, e)
+				} else if localHad[e.Name] {
+					stats.Deleted++
+				}
+				continue
+			}
+			kept = append(kept, e)
+		}
+		localPC.Entries = kept
+		localPC.Tombstones = mapToSortedTombstones(tombMap)
+		return stats
+	}
+
+	for _, t := range localVC.Tombstones {
+		addTomb(t)
+	}
+	for _, t := range otherTombs {
+		addTomb(t)
+	}
+	localHad := make(map[string]bool, len(localVC.Credentials))
+	for _, c := range localVC.Credentials {
+		localHad[hex.EncodeToString(c.ID)] = true
+	}
+	for _, oc := range otherCreds {
+		key := hex.EncodeToString(oc.ID)
+		if tombAt, dead := tombMap[key]; dead && !oc.CreatedAt.After(tombAt) {
+			continue
+		}
+		idx := -1
+		for i, c := range localVC.Credentials {
+			if bytes.Equal(c.ID, oc.ID) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			localVC.Credentials = append(localVC.Credentials, cloneCredential(oc))
+			stats.Added++
+			continue
+		}
+		cur := &localVC.Credentials[idx]
+		changed := false
+		if oc.SignCount > cur.SignCount {
+			cur.SignCount = oc.SignCount
+			changed = true
+		}
+		if cur.Group == "" && oc.Group != "" {
+			cur.Group = oc.Group
+			changed = true
+		}
+		if changed {
+			stats.Updated++
+		} else {
+			stats.Kept++
+		}
+	}
+	kept := make([]StoredCredential, 0, len(localVC.Credentials))
+	for _, c := range localVC.Credentials {
+		key := hex.EncodeToString(c.ID)
+		if tombAt, dead := tombMap[key]; dead {
+			if c.CreatedAt.After(tombAt) {
+				delete(tombMap, key)
+				kept = append(kept, c)
+			} else if localHad[key] {
+				stats.Deleted++
+			}
+			continue
+		}
+		kept = append(kept, c)
+	}
+	localVC.Credentials = kept
+	localVC.Tombstones = mapToSortedTombstones(tombMap)
+	return stats
+}
+
+func mapToSortedTombstones(m map[string]time.Time) []Tombstone {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]Tombstone, 0, len(m))
+	for k, at := range m {
+		out = append(out, Tombstone{Key: k, DeletedAt: at})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
 }
