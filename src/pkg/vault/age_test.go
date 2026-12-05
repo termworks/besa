@@ -351,3 +351,174 @@ func TestAgeVaultLevel2RecoveryAndRotation(t *testing.T) {
 		t.Fatalf("UnsealLevel2Recovery(yk2 after remove) = (%q, %v)", got2, err)
 	}
 }
+
+func TestAgeVaultMergeTombstonesAndInMemoryBytes(t *testing.T) {
+	t.Cleanup(tpm.SetProvider(newSimTPM(t)))
+	ykID, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ykRec := ykID.Recipient().String()
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	pA := filepath.Join(dirA, "vault.pkv.password")
+	pB := filepath.Join(dirB, "vault.pkv.password")
+
+	vA, err := CreateAge(pA, KindPassword, AgeCreateOptions{
+		HostLabel: "pc-a",
+		ExtraRecipients: []RecipientRecord{
+			{Label: "yubikey", Role: agevault.RoleYubiKey, Recipient: ykRec},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vA.Close()
+
+	tOld := time.Now().UTC().Add(-2 * time.Hour)
+	tMid := time.Now().UTC().Add(-1 * time.Hour)
+	tNew := time.Now().UTC().Add(1 * time.Minute)
+
+	_ = vA.AddPassword(PasswordRecord{Name: "keep/a", Password: []byte("a-old"), CreatedAt: tOld, UpdatedAt: tOld}, false)
+	_ = vA.AddPassword(PasswordRecord{Name: "drop/me", Password: []byte("gone"), CreatedAt: tOld, UpdatedAt: tOld}, false)
+	_ = vA.AddPassword(PasswordRecord{Name: "recreate/me", Password: []byte("v1"), CreatedAt: tOld, UpdatedAt: tOld}, false)
+	_ = vA.AddPassword(PasswordRecord{Name: "move/old", Password: []byte("moved-val"), CreatedAt: tOld, UpdatedAt: tOld}, false)
+
+	// Clone vault A to vault B.
+	rawInit, err := os.ReadFile(pA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pB, rawInit, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vB, err := OpenAge(pB, KindPassword, []age.Identity{ykID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vB.Close()
+
+	// On A: delete drop/me, delete recreate/me, rename move/old -> move/new.
+	if _, err := vA.RemovePasswords(func(r PasswordRecord) bool {
+		return r.Name == "drop/me" || r.Name == "recreate/me"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vA.MovePasswordFolder("move/old", "move/new", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// On B: update keep/a and re-create recreate/me with a newer timestamp after A's deletion.
+	_ = vB.AddPassword(PasswordRecord{Name: "keep/a", Password: []byte("a-new"), CreatedAt: tOld, UpdatedAt: tMid}, true)
+	_ = vB.AddPassword(PasswordRecord{Name: "recreate/me", Password: []byte("v2-reborn"), CreatedAt: tNew, UpdatedAt: tNew}, true)
+
+	rawA, _ := os.ReadFile(pA)
+	rawB, _ := os.ReadFile(pB)
+
+	// Test MergeAgeBytes in both directions (A<-B and B<-A) for symmetry.
+	mergedAB, statsAB, err := MergeAgeBytes(rawA, rawB, KindPassword, dirA, []age.Identity{ykID})
+	if err != nil {
+		t.Fatalf("MergeAgeBytes A<-B: %v", err)
+	}
+	if statsAB.Updated != 1 || statsAB.Added != 1 || statsAB.Deleted != 0 {
+		t.Fatalf("unexpected A<-B stats: %+v", statsAB)
+	}
+
+	mergedBA, statsBA, err := MergeAgeBytes(rawB, rawA, KindPassword, dirA, []age.Identity{ykID})
+	if err != nil {
+		t.Fatalf("MergeAgeBytes B<-A: %v", err)
+	}
+	if statsBA.Deleted != 2 || statsBA.Added != 1 {
+		t.Fatalf("unexpected B<-A stats (expected drop/me + move/old deleted, move/new added): %+v", statsBA)
+	}
+
+	for label, blob := range map[string][]byte{"A<-B": mergedAB, "B<-A": mergedBA} {
+		outPath := filepath.Join(t.TempDir(), "merged.pkv.password")
+		if err := os.WriteFile(outPath, blob, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mv, err := OpenAge(outPath, KindPassword, []age.Identity{ykID})
+		if err != nil {
+			t.Fatalf("%s open merged: %v", label, err)
+		}
+		if rec, err := mv.GetPassword("keep/a"); err != nil || string(rec.Password) != "a-new" {
+			t.Fatalf("%s keep/a = (%q, %v)", label, rec.Password, err)
+		}
+		if _, err := mv.GetPassword("drop/me"); err == nil {
+			t.Fatalf("%s drop/me should stay deleted", label)
+		}
+		if rec, err := mv.GetPassword("recreate/me"); err != nil || string(rec.Password) != "v2-reborn" {
+			t.Fatalf("%s recreate/me = (%q, %v)", label, rec.Password, err)
+		}
+		if _, err := mv.GetPassword("move/old"); err == nil {
+			t.Fatalf("%s move/old should stay deleted after rename", label)
+		}
+		if rec, err := mv.GetPassword("move/new"); err != nil || string(rec.Password) != "moved-val" {
+			t.Fatalf("%s move/new = (%q, %v)", label, rec.Password, err)
+		}
+		mv.Close()
+	}
+}
+
+func TestAgeVaultPasskeyMergeTombstoneAndSignCount(t *testing.T) {
+	t.Cleanup(tpm.SetProvider(newSimTPM(t)))
+	ykID, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ykRec := ykID.Recipient().String()
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	pA := filepath.Join(dirA, "vault.pkv.passkey")
+	pB := filepath.Join(dirB, "vault.pkv.passkey")
+
+	vA, err := CreateAge(pA, KindPasskey, AgeCreateOptions{
+		HostLabel: "pc-a",
+		ExtraRecipients: []RecipientRecord{
+			{Label: "yubikey", Role: agevault.RoleYubiKey, Recipient: ykRec},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vA.Close()
+
+	cKeep, _, err := vA.AddCredential(RPEntity{ID: "keep.example"}, UserEntity{ID: []byte("u1"), Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cDrop, _, err := vA.AddCredential(RPEntity{ID: "drop.example"}, UserEntity{ID: []byte("u2"), Name: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawInit, _ := os.ReadFile(pA)
+	_ = os.WriteFile(pB, rawInit, 0o600)
+	vB, err := OpenAge(pB, KindPasskey, []age.Identity{ykID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vB.Close()
+
+	// PC A deletes drop.example; PC B increments SignCount on keep.example.
+	if _, err := vA.Remove(func(c StoredCredential) bool { return bytes.Equal(c.ID, cDrop.ID) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vB.BumpSignCount(cKeep.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := vB.MergeFrom(vA)
+	if err != nil {
+		t.Fatalf("MergeFrom passkeys: %v", err)
+	}
+	if stats.Deleted != 1 {
+		t.Fatalf("expected 1 deleted passkey, got %+v", stats)
+	}
+	creds := vB.List()
+	if len(creds) != 1 || !bytes.Equal(creds[0].ID, cKeep.ID) || creds[0].SignCount != 1 {
+		t.Fatalf("unexpected merged passkeys: %+v", creds)
+	}
+}

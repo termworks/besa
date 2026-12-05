@@ -56,7 +56,7 @@ func TestPackagingDocsCoverFlags(t *testing.T) {
 				t.Errorf("%s: missing credential action %q", path, action)
 			}
 		}
-		for _, group := range []string{"password", "passkey", "serve"} {
+		for _, group := range []string{"password", "passkey", "serve", "sync"} {
 			if !strings.Contains(body, group) {
 				t.Errorf("%s: missing top-level command %q", path, group)
 			}

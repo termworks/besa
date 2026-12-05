@@ -472,6 +472,6 @@ func (s *credentialService) mergeVault(kind vault.Kind, opts credentialCmdOpts) 
 	if err != nil {
 		return err
 	}
-	s.diagf("merged %s vault: %d added, %d updated, %d kept", kind, stats.Added, stats.Updated, stats.Kept)
+	s.diagf("merged %s vault: %d added, %d updated, %d deleted, %d kept", kind, stats.Added, stats.Updated, stats.Deleted, stats.Kept)
 	return nil
 }

@@ -13,6 +13,7 @@ top_cmds=(
 	'passkey:manage encrypted passkeys'
 	'pk:alias for passkey'
 	'serve:run the virtual FIDO2 authenticator daemon'
+	'sync:synchronize encrypted vaults across machines over git'
 	'tpm-selftest:seal and unseal a test secret, then exit'
 	'version:print version, commit hash and commit date'
 	'help:show usage help'

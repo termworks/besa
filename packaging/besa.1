@@ -10,6 +10,9 @@ besa \- software FIDO2 authenticator and encrypted password/passkey manager for 
 .B besa serve
 [\fIOPTION\fR]...
 .br
+.B besa sync
+[\fIOPTION\fR]...
+.br
 .B besa
 .BR tpm-selftest | version | help
 .SH DESCRIPTION
@@ -77,7 +80,10 @@ List, add, or remove age recipients on a \fBModeAge\fR vault (\fBlist\fR, \fBadd
 Unlock a synced age vault with \fB\-\-identity FILE\fR (e.g. YubiKey) and enroll this machine's L0 and \fBPolicySigned\fR L1 PQ TPM keys (optional \fB\-\-pcr 7\fR).
 .TP
 .B merge
-Merge entries and recipients from another vault file per entry (newer \fBUpdatedAt\fR for passwords; union and max \fBSignCount\fR for passkeys).
+Merge entries, deletion tombstones, and recipients from another vault file per entry (newer \fBUpdatedAt\fR for passwords; union and max \fBSignCount\fR for passkeys).
+.TP
+.B sync
+Synchronize encrypted vaults across machines over git (\fBbesa sync\fR), automatically merging diverged \fBModeAge\fR vaults in memory without committing machine-local TPM keys.
 .TP
 .B show
 (\fBpassword\fR only) Print the full multi-line gopass document (\fB\-\-only\fR for line 1, \fB\-\-field KEY\fR, or \fB\-\-clip\fR).

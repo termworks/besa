@@ -237,10 +237,17 @@ func (v *Vault) ImportPasskey(cred StoredCredential, replace bool) error {
 				return fmt.Errorf("passkey for %s (%s) already exists (use --replace to overwrite)",
 					cred.RPID, CredIDPrefix(cred.ID))
 			}
+			oldID := hex.EncodeToString(v.contents.Credentials[conflicts[0]].ID)
+			newID := hex.EncodeToString(cred.ID)
+			if oldID != newID {
+				v.contents.Tombstones = upsertTombstone(v.contents.Tombstones, oldID, time.Now().UTC())
+			}
 			v.contents.Credentials[conflicts[0]] = cloneCredential(cred)
+			v.contents.Tombstones = clearTombstone(v.contents.Tombstones, newID)
 			return v.saveLocked()
 		}
 		v.contents.Credentials = append(v.contents.Credentials, cloneCredential(cred))
+		v.contents.Tombstones = clearTombstone(v.contents.Tombstones, hex.EncodeToString(cred.ID))
 		return v.saveLocked()
 	})
 }

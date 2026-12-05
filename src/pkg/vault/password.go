@@ -233,6 +233,7 @@ func (v *Vault) AddPassword(rec PasswordRecord, replace bool) error {
 			}
 			v.passwords.Entries = append(v.passwords.Entries, entry)
 		}
+		v.passwords.Tombstones = clearTombstone(v.passwords.Tombstones, entry.Name)
 		return v.saveLocked()
 	})
 }
@@ -292,6 +293,10 @@ func (v *Vault) RemovePasswords(pred func(PasswordRecord) bool) ([]PasswordRecor
 		if len(gone) == 0 {
 			return nil
 		}
+		now := time.Now().UTC()
+		for _, e := range gone {
+			v.passwords.Tombstones = upsertTombstone(v.passwords.Tombstones, e.Name, now)
+		}
 		v.passwords.Entries = kept
 		return v.saveLocked()
 	})
@@ -329,7 +334,12 @@ func (v *Vault) UpdatePassword(name string, fn func(*PasswordRecord) error) (Pas
 		if err := ValidatePasswordRecord(cand, false); err != nil {
 			return err
 		}
-		cand.UpdatedAt = time.Now().UTC()
+		now := time.Now().UTC()
+		cand.UpdatedAt = now
+		if cand.Name != name {
+			v.passwords.Tombstones = upsertTombstone(v.passwords.Tombstones, name, now)
+			v.passwords.Tombstones = clearTombstone(v.passwords.Tombstones, cand.Name)
+		}
 		v.passwords.Entries[idx] = cand
 		updated = clonePasswordRecord(cand)
 		return v.saveLocked()
@@ -438,8 +448,13 @@ func (v *Vault) MovePasswordFolder(srcPrefix, dstPrefix string, replace bool) (i
 
 		now := time.Now().UTC()
 		for _, p := range plans {
+			oldName := v.passwords.Entries[p.idx].Name
 			v.passwords.Entries[p.idx].Name = p.newName
 			v.passwords.Entries[p.idx].UpdatedAt = now
+			if !plannedDst[oldName] {
+				v.passwords.Tombstones = upsertTombstone(v.passwords.Tombstones, oldName, now)
+			}
+			v.passwords.Tombstones = clearTombstone(v.passwords.Tombstones, p.newName)
 		}
 		if len(dropIdx) > 0 {
 			kept := make([]PasswordRecord, 0, len(v.passwords.Entries)-len(dropIdx))
