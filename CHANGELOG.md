@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.5] - 2026-12-05
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Handle selection probes and cancel
+
 ## [0.3.4] - 2026-12-04
 
 ### <!-- 0 -->⛰️  Features

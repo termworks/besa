@@ -1216,6 +1216,49 @@ func (v *Vault) SignAssertionTxWithKey(rpID string, credID []byte, allow []Crede
 	return chosen, count, authData, sig, err
 }
 
+// SignAssertionSilent signs a CTAP2 silent probe (up=false) for a level-0 credential without mutating SignCount.
+func (v *Vault) SignAssertionSilent(rpID string, credID []byte, allow []CredentialDescriptor, clientDataHash []byte) (StoredCredential, []byte, []byte, error) {
+	var (
+		chosen   StoredCredential
+		authData []byte
+		sig      []byte
+	)
+	err := v.WithExclusiveTx(func() error {
+		idx := -1
+		for i := range v.contents.Credentials {
+			c := v.contents.Credentials[i]
+			if c.RPID == rpID && bytes.Equal(c.ID, credID) {
+				if len(allow) > 0 && !matchesAllowList(c.ID, allow) {
+					continue
+				}
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return errors.New("credential no longer present in vault")
+		}
+		c := v.contents.Credentials[idx]
+		if c.Level != LevelTPMOnly || len(c.PrivateKey) == 0 {
+			return errors.New("silent assertion not allowed for protected credential")
+		}
+		priv, err := parsePrivateKey(c.PrivateKey)
+		if err != nil {
+			return fmt.Errorf("stored key unusable: %w", err)
+		}
+		chosen = cloneCredential(c)
+		authData = BuildAuthData(rpID, 0, c.SignCount, nil)
+		signed := append(append([]byte{}, authData...), clientDataHash...)
+		digest := sha256.Sum256(signed)
+		sig, err = ecdsa.SignASN1(rand.Reader, priv, digest[:])
+		if err != nil {
+			return fmt.Errorf("signing silent assertion: %w", err)
+		}
+		return nil
+	})
+	return chosen, authData, sig, err
+}
+
 // List returns cloned passkey records refreshed from disk.
 func (v *Vault) List() []StoredCredential {
 	var out []StoredCredential

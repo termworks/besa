@@ -1,8 +1,10 @@
 package fido
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -59,54 +61,79 @@ func (a *Authenticator) consentIsFingerprint() bool {
 	return a.FingerprintConsent && a.Verifier != nil
 }
 
-func (a *Authenticator) requestConsent(rpID, title, affirmative, reason string) bool {
-	if a.consentIsFingerprint() {
-		return a.verifyUserFor(rpID, reason)
+func (a *Authenticator) requestConsent(ctx context.Context, rpID, title, affirmative, reason string) byte {
+	if ctx.Err() != nil {
+		return StatusKeepaliveCancel
 	}
-	choice, err := a.Approver.Confirm(title, []string{affirmative, "Cancel"})
+	if a.consentIsFingerprint() {
+		return a.verifyUserFor(ctx, rpID, reason)
+	}
+	choice, err := ui.ConfirmWithContext(ctx, a.Approver, title, []string{affirmative, "Cancel"})
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		a.log("approval cancelled: %s", reason)
+		return StatusKeepaliveCancel
+	}
 	if err != nil {
 		a.log("could not ask for approval: %v", err)
-		return false
+		return StatusOperationDenied
 	}
 	if choice != affirmative {
 		a.log("declined by user: %s", reason)
-		return false
+		return StatusOperationDenied
 	}
-	return a.verifyUserFor(rpID, reason)
+	return a.verifyUserFor(ctx, rpID, reason)
 }
 
-func (a *Authenticator) verifyUserFor(rpID, reason string) bool {
+func (a *Authenticator) verifyUserFor(ctx context.Context, rpID, reason string) byte {
+	if ctx.Err() != nil {
+		return StatusKeepaliveCancel
+	}
 	if a.Verifier == nil {
-		return true
+		return StatusOK
 	}
 	if rpID != "" && a.recentlyVerified(rpID) {
 		a.log("reusing the scan from moments ago for %s", rpID)
-		return true
+		return StatusOK
 	}
-	ok, err := a.Verifier.Verify(reason)
+	ok, err := auth.VerifyWithContext(ctx, a.Verifier, reason)
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		a.log("user verification cancelled: %s", reason)
+		return StatusKeepaliveCancel
+	}
 	if err != nil {
 		if a.StrictUV {
 			a.log("verification unavailable (%v); denying because -uv-strict is set", err)
 			ui.Notify("Verification unavailable", "Request denied")
-			return false
+			return StatusOperationDenied
 		}
 		a.log("verification unavailable (%v); accepting the desktop approval alone", err)
 		ui.Notify("Verification unavailable", "Approved on the desktop prompt alone")
-		return true
+		return StatusOK
 	}
 	if !ok {
 		a.log("user verification did not match")
 		ui.Notify("Verification failed", reason)
-		return false
+		return StatusOperationDenied
 	}
 	if rpID != "" {
 		a.markVerified(rpID)
 	}
-	return true
+	return StatusOK
 }
 
 // Handle decodes one CTAP2 CBOR message and returns the status-prefixed reply.
 func (a *Authenticator) Handle(payload []byte) []byte {
+	return a.HandleContext(context.Background(), payload)
+}
+
+// HandleContext decodes one CTAP2 CBOR message and honors ctx cancellation.
+func (a *Authenticator) HandleContext(ctx context.Context, payload []byte) []byte {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return []byte{StatusKeepaliveCancel}
+	}
 	if len(payload) == 0 {
 		return []byte{StatusInvalidLength}
 	}
@@ -116,11 +143,11 @@ func (a *Authenticator) Handle(payload []byte) []byte {
 	case CtapGetInfo:
 		return a.getInfo()
 	case CtapMakeCredential:
-		return a.makeCredential(body)
+		return a.makeCredential(ctx, body)
 	case CtapGetAssertion:
-		return a.getAssertion(body)
+		return a.getAssertion(ctx, body)
 	case CtapSelection:
-		return a.selection()
+		return a.selection(ctx)
 	case CtapReset:
 		a.log("refusing authenticatorReset")
 		return []byte{StatusOperationDenied}
@@ -150,26 +177,81 @@ func (a *Authenticator) getInfo() []byte {
 	return append([]byte{StatusOK}, body...)
 }
 
-func (a *Authenticator) selection() []byte {
-	choice, err := a.Approver.Confirm("Use Besa for this site?", []string{"Use it", "Cancel"})
-	if err != nil || choice != "Use it" {
-		return []byte{StatusOperationDenied}
+func (a *Authenticator) promptUseBesa(ctx context.Context) byte {
+	if ctx.Err() != nil {
+		return StatusKeepaliveCancel
 	}
-	return []byte{StatusOK}
+	choice, err := ui.ConfirmWithContext(ctx, a.Approver, "Use Besa for this site?", []string{"Use Besa", "Cancel"})
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		a.log("selection: cancelled")
+		return StatusKeepaliveCancel
+	}
+	if err != nil {
+		a.log("selection: prompt failed: %v", err)
+		return StatusOperationDenied
+	}
+	if choice != "Use Besa" {
+		a.log("selection: declined")
+		return StatusOperationDenied
+	}
+	if ctx.Err() != nil {
+		a.log("selection: cancelled after click; discarding")
+		return StatusKeepaliveCancel
+	}
+	a.log("selection: accepted (Use Besa)")
+	return StatusOK
 }
 
-func (a *Authenticator) makeCredential(body []byte) []byte {
+func (a *Authenticator) selection(ctx context.Context) []byte {
+	a.log("selection: CTAP2 authenticatorSelection -> prompting \"Use Besa\"")
+	return []byte{a.promptUseBesa(ctx)}
+}
+
+func hasEmptyPinAuth(req makeCredentialRequest) bool {
+	return req.PinUvAuthParam != nil && len(*req.PinUvAuthParam) == 0
+}
+
+func isSelectionProbe(req makeCredentialRequest) bool {
+	if hasEmptyPinAuth(req) {
+		return true
+	}
+	if strings.EqualFold(req.RP.ID, "make.me.blink") || strings.EqualFold(req.RP.ID, ".dummy") {
+		return true
+	}
+	if req.RP.ID != "" && !vault.IsPlausibleRPID(req.RP.ID) {
+		return true
+	}
+	if len(req.PubKeyCredParams) == 0 {
+		return true
+	}
+	return false
+}
+
+func (a *Authenticator) makeCredential(ctx context.Context, body []byte) []byte {
 	var req makeCredentialRequest
 	if err := ctapDecMode.Unmarshal(body, &req); err != nil {
 		a.log("makeCredential: malformed request: %v", err)
 		return []byte{StatusInvalidParameter}
 	}
-	if req.RP.ID == "" || len(req.ClientDataHash) != 32 {
+	if len(req.ClientDataHash) != 32 {
 		return []byte{StatusInvalidParameter}
 	}
-	if !vault.IsPlausibleRPID(req.RP.ID) {
-		a.log("makeCredential: refusing throwaway registration for %q", req.RP.ID)
+	if isSelectionProbe(req) {
+		emptyPinAuth := hasEmptyPinAuth(req)
+		a.log("makeCredential: FIDO 2.0 selection probe (rp=%q emptyPinAuth=%v params=%d) -> prompting \"Use Besa\"",
+			req.RP.ID, emptyPinAuth, len(req.PubKeyCredParams))
+		if status := a.promptUseBesa(ctx); status != StatusOK {
+			return []byte{status}
+		}
+		if emptyPinAuth {
+			a.log("makeCredential: selection probe accepted -> returning PIN_NOT_SET (0x35), no passkey created")
+			return []byte{StatusPinNotSet}
+		}
+		a.log("makeCredential: selection probe accepted -> returning UNSUPPORTED_ALGO (0x26), no passkey created")
 		return []byte{StatusUnsupportedAlgo}
+	}
+	if req.RP.ID == "" {
+		return []byte{StatusInvalidParameter}
 	}
 	if !supportsES256(req.PubKeyCredParams) {
 		a.log("makeCredential: RP %q did not offer ES256", req.RP.ID)
@@ -190,9 +272,12 @@ func (a *Authenticator) makeCredential(body []byte) []byte {
 		reason = fmt.Sprintf("Create a passkey for %s as %s", req.RP.ID, label)
 	}
 	if a.DefaultLevel >= vault.LevelTPMPAM || !a.consentIsFingerprint() {
-		if !a.requestConsent(req.RP.ID, title, "Create passkey", reason) {
-			return []byte{StatusOperationDenied}
+		if status := a.requestConsent(ctx, req.RP.ID, title, "Create passkey", reason); status != StatusOK {
+			return []byte{status}
 		}
+	}
+	if ctx.Err() != nil {
+		return []byte{StatusKeepaliveCancel}
 	}
 
 	cred, priv, excluded, err := a.Vault.AddCredentialWithLevel(req.RP, req.User, req.ExcludeList, a.DefaultLevel)
@@ -230,7 +315,7 @@ func (a *Authenticator) makeCredential(body []byte) []byte {
 	return append([]byte{StatusOK}, out...)
 }
 
-func (a *Authenticator) getAssertion(body []byte) []byte {
+func (a *Authenticator) getAssertion(ctx context.Context, body []byte) []byte {
 	var req GetAssertionRequest
 	if err := ctapDecMode.Unmarshal(body, &req); err != nil {
 		a.log("getAssertion: malformed request: %v", err)
@@ -240,16 +325,51 @@ func (a *Authenticator) getAssertion(body []byte) []byte {
 		return []byte{StatusInvalidParameter}
 	}
 
+	up := true
+	if v, ok := req.Options["up"]; ok {
+		up = v
+	}
+
 	matches := a.Vault.FindForRP(req.RPID, req.AllowList)
+	a.log("getAssertion: lookup rp=%s up=%v allowList=%d matches=%d", req.RPID, up, len(req.AllowList), len(matches))
 	if len(matches) == 0 {
-		a.log("getAssertion: no credential for %s", req.RPID)
+		a.log("getAssertion: no credential for %s -> NO_CREDENTIALS (0x2e)", req.RPID)
 		return []byte{StatusNoCredentials}
+	}
+
+	if !up {
+		chosen := matches[0]
+		if chosen.Level != vault.LevelTPMOnly {
+			a.log("getAssertion: silent lookup rp=%s matched protected level-%d credential -> UNSUPPORTED_OPTION (0x2b)", req.RPID, chosen.Level)
+			return []byte{StatusUnsupportedOption}
+		}
+		signedCred, authData, sig, err := a.Vault.SignAssertionSilent(req.RPID, chosen.ID, req.AllowList, req.ClientDataHash)
+		if err != nil {
+			a.log("getAssertion: silent lookup failed for %s: %v", req.RPID, err)
+			return []byte{StatusNoCredentials}
+		}
+		resp := GetAssertionResponse{
+			Credential: vault.CredentialDescriptor{Type: "public-key", ID: signedCred.ID},
+			AuthData:   authData,
+			Signature:  sig,
+		}
+		out, err := ctapEncMode.Marshal(resp)
+		if err != nil {
+			a.log("getAssertion: silent encode failed: %v", err)
+			return []byte{StatusOther}
+		}
+		a.log("getAssertion: silent lookup rp=%s -> OK (credential %s)", req.RPID, vault.CredIDPrefix(signedCred.ID))
+		return append([]byte{StatusOK}, out...)
 	}
 
 	chosen := matches[0]
 	if len(matches) > 1 {
 		picker := newAccountPicker(matches)
-		choice, err := a.Approver.Confirm(fmt.Sprintf("Sign in to %s as:", req.RPID), picker.rows())
+		choice, err := ui.ConfirmWithContext(ctx, a.Approver, fmt.Sprintf("Sign in to %s as:", req.RPID), picker.rows())
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			a.log("getAssertion: account picker cancelled for %s", req.RPID)
+			return []byte{StatusKeepaliveCancel}
+		}
 		if err != nil || choice == "" {
 			a.log("getAssertion: declined or timed out for %s", req.RPID)
 			return []byte{StatusOperationDenied}
@@ -261,8 +381,8 @@ func (a *Authenticator) getAssertion(body []byte) []byte {
 		}
 		chosen = picker.items[idx].cred
 		if chosen.Level >= vault.LevelTPMPAM {
-			if !a.verifyUserFor(req.RPID, fmt.Sprintf("Sign in to %s as %s", req.RPID, picker.items[idx].label)) {
-				return []byte{StatusOperationDenied}
+			if status := a.verifyUserFor(ctx, req.RPID, fmt.Sprintf("Sign in to %s as %s", req.RPID, picker.items[idx].label)); status != StatusOK {
+				return []byte{status}
 			}
 		}
 	} else {
@@ -277,15 +397,22 @@ func (a *Authenticator) getAssertion(body []byte) []byte {
 		}
 		if chosen.Level == vault.LevelTPMOnly && a.consentIsFingerprint() {
 		} else if chosen.Level == vault.LevelTPMOnly {
-			choice, err := a.Approver.Confirm(title, []string{"Sign in", "Cancel"})
+			choice, err := ui.ConfirmWithContext(ctx, a.Approver, title, []string{"Sign in", "Cancel"})
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				a.log("getAssertion: prompt cancelled for %s", req.RPID)
+				return []byte{StatusKeepaliveCancel}
+			}
 			if err != nil || choice != "Sign in" {
 				return []byte{StatusOperationDenied}
 			}
 		} else {
-			if !a.requestConsent(req.RPID, title, "Sign in", reason) {
-				return []byte{StatusOperationDenied}
+			if status := a.requestConsent(ctx, req.RPID, title, "Sign in", reason); status != StatusOK {
+				return []byte{status}
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return []byte{StatusKeepaliveCancel}
 	}
 
 	var entryPass []byte

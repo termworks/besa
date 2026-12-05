@@ -176,6 +176,17 @@ func NewPolkitVerifierForUser(uid uint32, logf func(string, ...any)) *PolkitVeri
 
 // Verify runs a fresh Polkit/PAM authorization check.
 func (pv *PolkitVerifier) Verify(reason string) (bool, error) {
+	return pv.VerifyContext(context.Background(), reason)
+}
+
+// VerifyContext runs a Polkit/PAM authorization check and cancels it if parentCtx is cancelled.
+func (pv *PolkitVerifier) VerifyContext(parentCtx context.Context, reason string) (bool, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return false, err
+	}
 	openFn := pv.openBus
 	if openFn == nil {
 		openFn = openSystemPolkitBus
@@ -208,7 +219,7 @@ func (pv *PolkitVerifier) Verify(reason string) (bool, error) {
 	if timeout <= 0 {
 		timeout = polkitTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	if pv.logf != nil {
@@ -216,11 +227,18 @@ func (pv *PolkitVerifier) Verify(reason string) (bool, error) {
 	}
 	res, err := bus.checkAuthorization(ctx, owner, subject, actionID, details, polkitAllowUI, cancelID)
 	if err != nil {
+		if parentCtx.Err() != nil {
+			_ = bus.cancelCheckAuthorization(owner, cancelID)
+			return false, parentCtx.Err()
+		}
 		if ctx.Err() != nil {
 			_ = bus.cancelCheckAuthorization(owner, cancelID)
 			return false, fmt.Errorf("%w: timed out after %s", ErrPolkitUnavailable, timeout)
 		}
 		return false, fmt.Errorf("%w: %v", ErrPolkitUnavailable, err)
+	}
+	if parentCtx.Err() != nil {
+		return false, parentCtx.Err()
 	}
 	return res.IsAuthorized, nil
 }

@@ -430,15 +430,17 @@ func runServe(opts serveOptions, svc *credentialService) error {
 		logf("WARNING: -auto-approve is set. Every request will be granted without asking.")
 		ap = ui.AutoApprover{}
 	} else {
-		ap, err = ui.NewMenuApprover()
+		ap, err = ui.NewNotificationApprover()
 		if err != nil {
 			if fingerprintConsent {
-				logf("no desktop approval menu (%v); running headless with %s consent", err, opts.uv)
+				logf("no interactive notification server (%v); running headless with %s consent", err, opts.uv)
 				ap = ui.HeadlessApprover{}
 			} else {
 				return fmt.Errorf("no approval UI available: %w\n"+
-					"       (omarchy-menu-select is required, or run with -consent pam / -auto-approve)", err)
+					"       (a FreeDesktop org.freedesktop.Notifications server with 'actions' support is required, or run with -consent pam / -auto-approve)", err)
 			}
+		} else {
+			logf("interactive prompts wired via org.freedesktop.Notifications")
 		}
 	}
 
@@ -466,9 +468,12 @@ func runServe(opts serveOptions, svc *credentialService) error {
 		return err
 	}
 
+	stack := fido.NewCtapHIDContext(dev, authenticator.HandleContext, vlogf)
+
 	var shutdownOnce sync.Once
 	shutdown := func() {
 		shutdownOnce.Do(func() {
+			stack.CancelAll()
 			if secretsSrv != nil {
 				secretsSrv.Close()
 			}
@@ -495,7 +500,6 @@ func runServe(opts serveOptions, svc *credentialService) error {
 
 	go fido.ReportNode(logf)
 
-	stack := fido.NewCtapHID(dev, authenticator.Handle, vlogf)
 	for {
 		ev, err := dev.Read()
 		if err != nil {
@@ -508,8 +512,10 @@ func runServe(opts serveOptions, svc *credentialService) error {
 			vlogf("device opened by a client")
 		case fido.UHIDClose:
 			vlogf("device closed by a client")
+			stack.CancelAll()
 		case fido.UHIDStop:
 			vlogf("UHID_STOP")
+			stack.CancelAll()
 		case fido.UHIDOutput:
 			stack.HandlePacket(ev.Data)
 		default:

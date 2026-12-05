@@ -2,6 +2,7 @@ package fido
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -148,7 +149,7 @@ func TestAccountPickerMatchSelectsByIndexAndCredID(t *testing.T) {
 	p := newAccountPicker([]vault.StoredCredential{first, second})
 
 	if i := p.match(p.items[1].key); i != 1 {
-		t.Fatalf("omarchy key matched index %d, want 1", i)
+		t.Fatalf("picker key matched index %d, want 1", i)
 	}
 	if i := p.match(p.items[1].row); i != 1 {
 		t.Fatalf("raw row matched index %d, want 1", i)
@@ -259,7 +260,7 @@ func TestGetAssertionDuplicateNamesSelectsChosenCredential(t *testing.T) {
 	ap := &scriptedApprover{reply: want.key}
 	a := &Authenticator{Vault: v, Approver: ap, Logf: func(string, ...any) {}}
 
-	resp := decodeAssertion(t, a.getAssertion(encodeGetAssertion(t, "example.test")))
+	resp := decodeAssertion(t, a.getAssertion(context.Background(), encodeGetAssertion(t, "example.test")))
 	if !bytes.Equal(resp.Credential.ID, first.ID) {
 		t.Fatalf("signed credential %x, want %x", resp.Credential.ID, first.ID)
 	}
@@ -275,7 +276,7 @@ func TestGetAssertionDuplicateNamesBareLabelDenied(t *testing.T) {
 	ap := &scriptedApprover{reply: "alice"}
 	a := &Authenticator{Vault: v, Approver: ap, Logf: func(string, ...any) {}}
 
-	raw := a.getAssertion(encodeGetAssertion(t, "example.test"))
+	raw := a.getAssertion(context.Background(), encodeGetAssertion(t, "example.test"))
 	if raw[0] != StatusOperationDenied {
 		t.Fatalf("status = 0x%02x, want denied", raw[0])
 	}
@@ -290,7 +291,7 @@ func TestGetAssertionSelectsByCredentialIDPrefix(t *testing.T) {
 	ap := &scriptedApprover{reply: vault.CredIDPrefix(first.ID)}
 	a := &Authenticator{Vault: v, Approver: ap, Logf: func(string, ...any) {}}
 
-	resp := decodeAssertion(t, a.getAssertion(encodeGetAssertion(t, "example.test")))
+	resp := decodeAssertion(t, a.getAssertion(context.Background(), encodeGetAssertion(t, "example.test")))
 	if !bytes.Equal(resp.Credential.ID, first.ID) {
 		t.Fatalf("signed credential %x, want %x", resp.Credential.ID, first.ID)
 	}
@@ -304,7 +305,7 @@ func TestGetAssertionAutoApprovePicksNewestWhenNamesCollide(t *testing.T) {
 	v := testVaultWith(t, first, second)
 	a := &Authenticator{Vault: v, Approver: ui.AutoApprover{}, Logf: func(string, ...any) {}}
 
-	resp := decodeAssertion(t, a.getAssertion(encodeGetAssertion(t, "example.test")))
+	resp := decodeAssertion(t, a.getAssertion(context.Background(), encodeGetAssertion(t, "example.test")))
 	if !bytes.Equal(resp.Credential.ID, second.ID) {
 		t.Fatalf("auto-approve signed %x, want %x", resp.Credential.ID, second.ID)
 	}
@@ -411,8 +412,164 @@ func TestGetAssertionLogNamesCredential(t *testing.T) {
 		Vault: v, Approver: &scriptedApprover{reply: want.key},
 		Logf: func(f string, args ...any) { logs = append(logs, fmt.Sprintf(f, args...)) },
 	}
-	decodeAssertion(t, a.getAssertion(encodeGetAssertion(t, "example.test")))
+	decodeAssertion(t, a.getAssertion(context.Background(), encodeGetAssertion(t, "example.test")))
 	if len(logs) == 0 || !strings.Contains(logs[len(logs)-1], vault.CredIDPrefix(first.ID)) {
 		t.Fatalf("final log line does not name the credential: %q", logs)
+	}
+}
+
+func TestFIDO2SelectionProbePromptsAndNeverCreatesPasskey(t *testing.T) {
+	v := testVaultWith(t)
+
+	cases := []struct {
+		name       string
+		payload    []byte
+		reply      string
+		wantStatus byte
+	}{
+		{
+			name: "firefox make.me.blink probe accepted",
+			payload: func() []byte {
+				body, _ := MarshalCBOR(makeCredentialRequest{
+					ClientDataHash: bytes.Repeat([]byte{0}, 32),
+					RP:             vault.RPEntity{ID: "make.me.blink", Name: "make.me.blink"},
+					User:           vault.UserEntity{ID: []byte{0}, Name: "make.me.blink"},
+				})
+				return append([]byte{CtapMakeCredential}, body...)
+			}(),
+			reply:      "Use Besa",
+			wantStatus: StatusUnsupportedAlgo,
+		},
+		{
+			name: "ctap2 dummy empty pinUvAuthParam accepted",
+			payload: func() []byte {
+				empty := []byte{}
+				body, _ := MarshalCBOR(makeCredentialRequest{
+					ClientDataHash:   bytes.Repeat([]byte{0}, 32),
+					RP:               vault.RPEntity{ID: ".dummy"},
+					User:             vault.UserEntity{ID: []byte{0}, Name: "dummy"},
+					PubKeyCredParams: []pubKeyCredParam{{Type: "public-key", Alg: algES256}},
+					PinUvAuthParam:   &empty,
+				})
+				return append([]byte{CtapMakeCredential}, body...)
+			}(),
+			reply:      "Use Besa",
+			wantStatus: StatusPinNotSet,
+		},
+		{
+			name: "valid RP with empty pinUvAuthParam treated as selection probe",
+			payload: func() []byte {
+				empty := []byte{}
+				body, _ := MarshalCBOR(makeCredentialRequest{
+					ClientDataHash:   bytes.Repeat([]byte{2}, 32),
+					RP:               vault.RPEntity{ID: "example.com"},
+					User:             vault.UserEntity{ID: []byte{1}, Name: "alice"},
+					PubKeyCredParams: []pubKeyCredParam{{Type: "public-key", Alg: algES256}},
+					PinUvAuthParam:   &empty,
+				})
+				return append([]byte{CtapMakeCredential}, body...)
+			}(),
+			reply:      "Use Besa",
+			wantStatus: StatusPinNotSet,
+		},
+		{
+			name: "selection probe declined",
+			payload: func() []byte {
+				body, _ := MarshalCBOR(makeCredentialRequest{
+					ClientDataHash: bytes.Repeat([]byte{0}, 32),
+					RP:             vault.RPEntity{ID: "make.me.blink"},
+					User:           vault.UserEntity{ID: []byte{0}, Name: "make.me.blink"},
+				})
+				return append([]byte{CtapMakeCredential}, body...)
+			}(),
+			reply:      "Cancel",
+			wantStatus: StatusOperationDenied,
+		},
+		{
+			name:       "ctapSelection accepted",
+			payload:    []byte{CtapSelection},
+			reply:      "Use Besa",
+			wantStatus: StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ap := &scriptedApprover{reply: tc.reply}
+			a := &Authenticator{Vault: v, Approver: ap, Logf: func(string, ...any) {}}
+			got := a.Handle(tc.payload)
+			if len(got) != 1 || got[0] != tc.wantStatus {
+				t.Fatalf("status = %x, want [%02x]", got, tc.wantStatus)
+			}
+			if ap.title != "Use Besa for this site?" {
+				t.Fatalf("prompt title = %q, want Use Besa prompt", ap.title)
+			}
+			if len(ap.choices) < 1 || ap.choices[0] != "Use Besa" {
+				t.Fatalf("prompt choices = %#v, want Use Besa first", ap.choices)
+			}
+			if creds := v.List(); len(creds) != 0 {
+				t.Fatalf("selection probe created %d passkey(s)", len(creds))
+			}
+		})
+	}
+}
+
+func TestGetAssertionSilentLookupSeparateFromSelection(t *testing.T) {
+	l0 := testCred(t, "aaaaaaaaaaaaaaaa", "besa.example", "alice", time.Now())
+	l1 := testCred(t, "bbbbbbbbbbbbbbbb", "protected.example", "bob", time.Now())
+	l1.Level = vault.LevelTPMPAM
+	v := testVaultWith(t, l0, l1)
+
+	ap := &scriptedApprover{reply: "Sign in"}
+	a := &Authenticator{Vault: v, Approver: ap, Logf: func(string, ...any) {}}
+
+	encodeReq := func(rp string, up bool) []byte {
+		body, err := MarshalCBOR(GetAssertionRequest{
+			RPID:           rp,
+			ClientDataHash: bytes.Repeat([]byte{3}, 32),
+			Options:        map[string]bool{"up": up},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append([]byte{CtapGetAssertion}, body...)
+	}
+
+	// Missing credential (Cloudflare) returns NO_CREDENTIALS without prompting.
+	for _, up := range []bool{false, true} {
+		got := a.Handle(encodeReq("dash.cloudflare.com", up))
+		if len(got) != 1 || got[0] != StatusNoCredentials {
+			t.Fatalf("cloudflare up=%v: got %x, want NO_CREDENTIALS", up, got)
+		}
+		if ap.title != "" {
+			t.Fatalf("cloudflare up=%v unexpectedly prompted: %q", up, ap.title)
+		}
+	}
+
+	// Silent lookup (up=false) for L0 credential succeeds with UP=0 and no prompt or counter bump.
+	got := a.Handle(encodeReq("besa.example", false))
+	resp := decodeAssertion(t, got)
+	if !bytes.Equal(resp.Credential.ID, l0.ID) {
+		t.Fatalf("silent assertion credential = %x, want %x", resp.Credential.ID, l0.ID)
+	}
+	if resp.AuthData[32]&vault.FlagUserPresent != 0 {
+		t.Fatalf("silent assertion set UP flag: 0x%02x", resp.AuthData[32])
+	}
+	if ap.title != "" {
+		t.Fatalf("silent lookup unexpectedly prompted: %q", ap.title)
+	}
+	for _, c := range v.List() {
+		if bytes.Equal(c.ID, l0.ID) && c.SignCount != 0 {
+			t.Fatalf("silent lookup incremented SignCount to %d", c.SignCount)
+		}
+	}
+
+	// Silent lookup (up=false) for protected L1 credential does not prompt or unlock.
+	gotL1 := a.Handle(encodeReq("protected.example", false))
+	if len(gotL1) != 1 || gotL1[0] != StatusUnsupportedOption {
+		t.Fatalf("protected silent lookup = %x, want UNSUPPORTED_OPTION (0x2b)", gotL1)
+	}
+	if ap.title != "" {
+		t.Fatalf("protected silent lookup unexpectedly prompted: %q", ap.title)
 	}
 }
