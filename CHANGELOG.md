@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.6] - 2026-12-05
+
+### <!-- 0 -->⛰️  Features
+
+- Add tombstones and git sync
+
 ## [0.3.5] - 2026-12-05
 
 ### <!-- 1 -->🐛 Bug Fixes
