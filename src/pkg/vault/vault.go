@@ -142,6 +142,7 @@ type StoredCredential struct {
 	RecoverySecret []byte    `json:"recovery_secret,omitempty"`
 	SignCount      uint32    `json:"sign_count"`
 	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at,omitempty"`
 }
 
 // RecipientRecord describes one age recipient configured on a ModeAge vault.
@@ -160,9 +161,10 @@ type Tombstone struct {
 }
 
 type vaultContents struct {
-	Recipients  []RecipientRecord  `json:"recipients,omitempty"`
-	Credentials []StoredCredential `json:"credentials"`
-	Tombstones  []Tombstone        `json:"tombstones,omitempty"`
+	Recipients          []RecipientRecord  `json:"recipients,omitempty"`
+	RecipientTombstones []Tombstone        `json:"recipient_tombstones,omitempty"`
+	Credentials         []StoredCredential `json:"credentials"`
+	Tombstones          []Tombstone        `json:"tombstones,omitempty"`
 }
 
 // PasswordRecord holds one password entry inside the password vault.
@@ -181,10 +183,11 @@ type PasswordRecord struct {
 }
 
 type passwordVaultContents struct {
-	Purpose    string            `json:"purpose"`
-	Recipients []RecipientRecord `json:"recipients,omitempty"`
-	Entries    []PasswordRecord  `json:"entries"`
-	Tombstones []Tombstone       `json:"tombstones,omitempty"`
+	Purpose             string            `json:"purpose"`
+	Recipients          []RecipientRecord `json:"recipients,omitempty"`
+	RecipientTombstones []Tombstone       `json:"recipient_tombstones,omitempty"`
+	Entries             []PasswordRecord  `json:"entries"`
+	Tombstones          []Tombstone       `json:"tombstones,omitempty"`
 }
 
 // Vault manages an encrypted passkey or password file on disk.
