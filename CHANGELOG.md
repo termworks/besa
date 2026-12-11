@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0] - 2026-12-11
+
+### <!-- 0 -->⛰️  Features
+
+- Add mesh sync, lua config and enroll
+
+## [0.3.7] - 2026-12-10
+
 ## [0.3.7] - 2026-12-10
 
 ### <!-- 7 -->⚙️ Miscellaneous Tasks
