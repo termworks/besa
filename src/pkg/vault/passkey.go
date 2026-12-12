@@ -36,6 +36,7 @@ type PasskeyMetadata struct {
 	Level       uint8     `json:"level"`
 	SignCount   uint32    `json:"sign_count"`
 	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
 }
 
 // ToPasskeyMetadata projects a passkey credential without its private key.
@@ -51,6 +52,7 @@ func ToPasskeyMetadata(c StoredCredential) PasskeyMetadata {
 		Level:       c.Level,
 		SignCount:   c.SignCount,
 		CreatedAt:   c.CreatedAt,
+		UpdatedAt:   c.UpdatedAt,
 	}
 }
 
@@ -286,6 +288,7 @@ func (v *Vault) UpdatePasskey(id []byte, fn func(*StoredCredential) error) (Stor
 		if err := fn(&cand); err != nil {
 			return err
 		}
+		cand.UpdatedAt = time.Now().UTC()
 		if err := ValidatePasskeyRecord(cand); err != nil {
 			return err
 		}
@@ -319,6 +322,7 @@ func (v *Vault) UpdatePasskeysBatch(updates map[string]StoredCredential) error {
 			cand.PrivateKey = append([]byte(nil), upd.PrivateKey...)
 			cand.LockedSecret = append([]byte(nil), upd.LockedSecret...)
 			cand.RecoverySecret = append([]byte(nil), upd.RecoverySecret...)
+			cand.UpdatedAt = time.Now().UTC()
 			if err := ValidatePasskeyRecord(cand); err != nil {
 				return fmt.Errorf("passkey %s: %w", CredIDPrefix(cur.ID), err)
 			}

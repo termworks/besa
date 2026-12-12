@@ -3,6 +3,7 @@ package vault
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,7 +274,7 @@ func WritePrivateNewFile(path string, data []byte, protectedVaults ...string) er
 	return syncDir(dir)
 }
 
-// ReadRegularFileLimited reads a non-directory file with a strict byte cap.
+// ReadRegularFileLimited reads a non-directory file, enforcing maxBytes when > 0.
 func ReadRegularFileLimited(path string, maxBytes int64, rejectSymlink bool) ([]byte, error) {
 	if rejectSymlink {
 		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -292,37 +293,18 @@ func ReadRegularFileLimited(path string, maxBytes int64, rejectSymlink bool) ([]
 	if fi.IsDir() {
 		return nil, fmt.Errorf("%q is a directory", path)
 	}
-	if fi.Size() > maxBytes {
+	if maxBytes > 0 && fi.Size() > maxBytes {
 		return nil, fmt.Errorf("file %q exceeds maximum size of %d bytes", path, maxBytes)
 	}
-	buf := make([]byte, maxBytes+1)
-	n, err := readFullUpTo(f, buf)
+	if maxBytes <= 0 {
+		return io.ReadAll(f)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(n) > maxBytes {
+	if int64(len(raw)) > maxBytes {
 		return nil, fmt.Errorf("file %q exceeds maximum size of %d bytes", path, maxBytes)
 	}
-	return buf[:n], nil
-}
-
-func readFullUpTo(f *os.File, buf []byte) (int, error) {
-	total := 0
-	for total < len(buf) {
-		n, err := f.Read(buf[total:])
-		total += n
-		if err != nil {
-			if errors.Is(err, os.ErrClosed) {
-				return total, err
-			}
-			if err.Error() == "EOF" {
-				return total, nil
-			}
-			return total, err
-		}
-		if n == 0 {
-			return total, nil
-		}
-	}
-	return total, nil
+	return raw, nil
 }

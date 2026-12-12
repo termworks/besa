@@ -46,7 +46,7 @@
           pname = "besa";
           inherit version;
           src = lib.cleanSource ./.;
-          vendorHash = "sha256-eWTKCIQOoMQqzETCB/SLkoWfrWkyLIdAkWW+p0JWgwo=";
+          vendorHash = "sha256-soJxVCWBSgqUS+32xoaOi7lskXUvmtJw+QiqW62B4Mg=";
           subPackages = [ "src" ];
           env.CGO_ENABLED = "0";
           ldflags =

@@ -147,10 +147,51 @@ func TestPasswordCRUDExportImportAndValidation(t *testing.T) {
 		t.Fatalf("after import got (%d, %q), want %q", code, stdout, rawSecret)
 	}
 
-	h.fds[4] = strings.Repeat("A", vault.MaxPasswordBytes+1) + "\n"
-	if code, _, _ := h.run("password", "add", "--vault", vaultPath, "--passphrase-fd", "3",
-		"--password-fd", "4", "oversized/entry"); code == 0 {
-		t.Fatal("oversized password on fd should fail")
+	bigFD := strings.Repeat("A", 256*1024)
+	h.fds[4] = bigFD + "\n"
+	if code, _, stderr := h.run("password", "add", "--vault", vaultPath, "--passphrase-fd", "3",
+		"--password-fd", "4", "services/hive/keep/large-fd-entry"); code != 0 {
+		t.Fatalf("large password on fd should succeed: %s", stderr)
+	}
+	code, stdout, stderr = h.run("password", "get", "--vault", vaultPath, "--passphrase-fd", "3", "services/hive/keep/large-fd-entry")
+	if code != 0 || stdout != bigFD {
+		t.Fatalf("large fd get: code=%d len=%d want=%d stderr=%s", code, len(stdout), len(bigFD), stderr)
+	}
+
+	bigBlob := make([]byte, 512*1024)
+	for i := range bigBlob {
+		bigBlob[i] = byte(i % 251)
+	}
+	bigBlob = append(bigBlob, '\n')
+	bigFile := filepath.Join(dir, "veco.age")
+	if err := os.WriteFile(bigFile, bigBlob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := h.run("password", "add", "--vault", vaultPath, "--passphrase-fd", "3",
+		"--file", bigFile, "services/hive/keep/veco.archive.full"); code != 0 {
+		t.Fatalf("large binary --file should succeed: %s", stderr)
+	}
+	code, stdout, stderr = h.run("password", "get", "--full", "--vault", vaultPath, "--passphrase-fd", "3", "services/hive/keep/veco.archive.full")
+	if code != 0 || stdout != string(bigBlob) {
+		t.Fatalf("large --file get --full: code=%d len=%d want=%d stderr=%s", code, len(stdout), len(bigBlob), stderr)
+	}
+
+	code, stdout, stderr = h.run("password", "ls", "--flat", "--vault", vaultPath, "--passphrase-fd", "3")
+	if code != 0 {
+		t.Fatalf("pw ls --flat: %s", stderr)
+	}
+	if !strings.Contains(stdout, "services/hive/keep/veco.archive.full") || strings.Contains(stdout, "…") {
+		t.Fatalf("pw ls --flat truncated long entry name:\n%s", stdout)
+	}
+
+	bigExport := filepath.Join(dir, "big.export.json")
+	if code, _, stderr := h.run("password", "export", "--vault", vaultPath, "--passphrase-fd", "3",
+		"--output", bigExport, "services/hive/keep/veco.archive.full"); code != 0 {
+		t.Fatalf("large export: %s", stderr)
+	}
+	if code, _, stderr := h.run("password", "import", "--vault", vaultPath, "--passphrase-fd", "3",
+		"--replace", "--input", bigExport); code != 0 {
+		t.Fatalf("large import: %s", stderr)
 	}
 }
 

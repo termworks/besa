@@ -657,6 +657,9 @@ func EnrollMachine(path string, kind Kind, extraIDs []age.Identity, hostLabel st
 			Label: l1.Label, Role: agevault.RoleTPML1, Recipient: l1.Recipient, PCRs: l1.PCRs, AddedAt: now,
 		})
 		v.setRecipientsSliceLocked(recs)
+		rt := clearTombstone(v.recipientTombstonesSliceLocked(), l0.Recipient)
+		rt = clearTombstone(rt, l1.Recipient)
+		v.setRecipientTombstonesSliceLocked(rt)
 
 		if err := v.reencryptLevel1EntriesLocked(extraIDs); err != nil {
 			return err
@@ -689,6 +692,7 @@ func (v *Vault) AddRecipient(rec RecipientRecord, extraIDs []age.Identity) error
 		}
 		recs := upsertRecipient(v.recipientsSliceLocked(), rec)
 		v.setRecipientsSliceLocked(recs)
+		v.setRecipientTombstonesSliceLocked(clearTombstone(v.recipientTombstonesSliceLocked(), rec.Recipient))
 		if rec.Role == agevault.RoleTPML1 || rec.Role == agevault.RoleYubiKey || rec.Role == agevault.RoleRecovery {
 			if err := v.reencryptLevel1EntriesLocked(extraIDs); err != nil {
 				return err
@@ -721,9 +725,11 @@ func (v *Vault) RemoveRecipient(selector string, extraIDs []age.Identity) (int, 
 		}
 		cur := v.recipientsSliceLocked()
 		var kept []RecipientRecord
+		var gone []RecipientRecord
 		for _, r := range cur {
 			if r.Label == needle || r.Recipient == needle || strings.HasPrefix(r.Recipient, needle) {
 				removed++
+				gone = append(gone, r)
 				continue
 			}
 			kept = append(kept, r)
@@ -743,6 +749,12 @@ func (v *Vault) RemoveRecipient(selector string, extraIDs []age.Identity) (int, 
 			return errors.New("refusing to remove the last outer decryption recipient")
 		}
 		v.setRecipientsSliceLocked(kept)
+		now := time.Now().UTC()
+		rt := v.recipientTombstonesSliceLocked()
+		for _, r := range gone {
+			rt = upsertTombstone(rt, r.Recipient, now)
+		}
+		v.setRecipientTombstonesSliceLocked(rt)
 		if len(v.level1RecipientStringsLocked()) > 0 {
 			if err := v.reencryptLevel1EntriesLocked(extraIDs); err != nil {
 				return err
@@ -759,6 +771,80 @@ func (v *Vault) RemoveRecipient(selector string, extraIDs []age.Identity) (int, 
 		return v.saveLocked()
 	})
 	return removed, err
+}
+
+func (v *Vault) recipientTombstonesSliceLocked() []Tombstone {
+	if v.kind == KindPassword {
+		return v.passwords.RecipientTombstones
+	}
+	return v.contents.RecipientTombstones
+}
+
+func (v *Vault) setRecipientTombstonesSliceLocked(tombs []Tombstone) {
+	if v.kind == KindPassword {
+		v.passwords.RecipientTombstones = tombs
+	} else {
+		v.contents.RecipientTombstones = tombs
+	}
+}
+
+func mergeRecipients(localRecs, otherRecs []RecipientRecord, localTombs, otherTombs []Tombstone) ([]RecipientRecord, []Tombstone) {
+	tombMap := map[string]time.Time{}
+	addTomb := func(t Tombstone) {
+		if t.Key == "" || t.DeletedAt.IsZero() {
+			return
+		}
+		if prev, ok := tombMap[t.Key]; !ok || t.DeletedAt.After(prev) {
+			tombMap[t.Key] = t.DeletedAt
+		}
+	}
+	for _, t := range localTombs {
+		addTomb(t)
+	}
+	for _, t := range otherTombs {
+		addTomb(t)
+	}
+
+	merged := append([]RecipientRecord(nil), localRecs...)
+	for _, r := range otherRecs {
+		merged = upsertRecipientLatest(merged, r)
+	}
+
+	var kept []RecipientRecord
+	for _, r := range merged {
+		if tombAt, dead := tombMap[r.Recipient]; dead {
+			if r.AddedAt.After(tombAt) {
+				delete(tombMap, r.Recipient)
+				kept = append(kept, r)
+			}
+			continue
+		}
+		kept = append(kept, r)
+	}
+	// Safety invariant: never drop every outer recipient during merge.
+	hasOuter := false
+	for _, r := range kept {
+		if r.Role == agevault.RoleTPML0 || r.Role == agevault.RoleYubiKey || r.Role == agevault.RoleRecovery {
+			hasOuter = true
+			break
+		}
+	}
+	if !hasOuter {
+		kept = merged
+	}
+	return kept, mapToSortedTombstones(tombMap)
+}
+
+func upsertRecipientLatest(recs []RecipientRecord, add RecipientRecord) []RecipientRecord {
+	for i, r := range recs {
+		if r.Recipient == add.Recipient {
+			if add.AddedAt.After(r.AddedAt) {
+				recs[i] = add
+			}
+			return recs
+		}
+	}
+	return upsertRecipient(recs, add)
 }
 
 func upsertRecipient(recs []RecipientRecord, add RecipientRecord) []RecipientRecord {
@@ -800,6 +886,12 @@ func (v *Vault) MergeFrom(other *Vault) (MergeStats, error) {
 
 	otherRecs, _ := other.Recipients()
 	otherTombs, _ := other.Tombstones()
+	var otherRecTombs []Tombstone
+	if other.kind == KindPassword {
+		otherRecTombs = append([]Tombstone(nil), other.passwords.RecipientTombstones...)
+	} else {
+		otherRecTombs = append([]Tombstone(nil), other.contents.RecipientTombstones...)
+	}
 	var (
 		otherEntries []PasswordRecord
 		otherCreds   []StoredCredential
@@ -816,16 +908,54 @@ func (v *Vault) MergeFrom(other *Vault) (MergeStats, error) {
 
 	err := v.WithExclusiveTx(func() error {
 		if v.mode == ModeAge {
-			mergedRecs := append([]RecipientRecord(nil), v.recipientsSliceLocked()...)
-			for _, r := range otherRecs {
-				mergedRecs = upsertRecipient(mergedRecs, r)
-			}
+			mergedRecs, mergedRecTombs := mergeRecipients(
+				v.recipientsSliceLocked(), otherRecs,
+				v.recipientTombstonesSliceLocked(), otherRecTombs,
+			)
 			v.setRecipientsSliceLocked(mergedRecs)
+			v.setRecipientTombstonesSliceLocked(mergedRecTombs)
 		}
 		stats = mergePayloads(v.kind, &v.contents, &v.passwords, otherEntries, otherCreds, otherTombs)
 		return v.saveLocked()
 	})
 	return stats, err
+}
+
+// ErrUnlockIdentityRequired signals that decryption needs a YubiKey or age identity not currently available.
+var ErrUnlockIdentityRequired = errors.New("yubikey or age identity required to unlock vault")
+
+// UnlockState summarizes how the local machine can currently unlock an age vault on disk.
+type UnlockState int
+
+const (
+	UnlockMissing UnlockState = iota
+	UnlockTPM
+	UnlockIdentityOnly
+	UnlockLocked
+)
+
+// InspectAgeUnlock checks whether vaultPath can be decrypted by local TPM L0, only by extraIDs, or neither.
+func InspectAgeUnlock(vaultPath, ageDir string, extraIDs []age.Identity) UnlockState {
+	raw, err := os.ReadFile(vaultPath)
+	if err != nil {
+		return UnlockMissing
+	}
+	if !agevault.IsAgeFile(raw) {
+		return UnlockLocked
+	}
+	if tpmIDs := collectOuterIdentities(ageDir, nil); len(tpmIDs) > 0 {
+		if plain, decErr := agevault.Decrypt(raw, tpmIDs...); decErr == nil {
+			harden.Zero(plain)
+			return UnlockTPM
+		}
+	}
+	if len(extraIDs) > 0 {
+		if plain, decErr := agevault.Decrypt(raw, extraIDs...); decErr == nil {
+			harden.Zero(plain)
+			return UnlockIdentityOnly
+		}
+	}
+	return UnlockLocked
 }
 
 // MergeAgeBytes decrypts two ModeAge vault blobs in memory, merges entries, tombstones,
@@ -837,18 +967,18 @@ func MergeAgeBytes(localRaw, remoteRaw []byte, kind Kind, ageDir string, extraID
 	}
 	ids := collectOuterIdentities(ageDir, extraIDs)
 	if len(ids) == 0 {
-		return nil, stats, errors.New("no age identities available (enroll this machine with `enroll` or pass --identity)")
+		return nil, stats, fmt.Errorf("%w (enroll this machine with `besa sync --enroll` or pass --identity)", ErrUnlockIdentityRequired)
 	}
 
 	localPlain, err := agevault.Decrypt(localRaw, ids...)
 	if err != nil {
-		return nil, stats, fmt.Errorf("unlocking local %s vault: %w", kind, err)
+		return nil, stats, fmt.Errorf("%w: unlocking local %s vault: %v", ErrUnlockIdentityRequired, kind, err)
 	}
 	defer harden.Zero(localPlain)
 
 	remotePlain, err := agevault.Decrypt(remoteRaw, ids...)
 	if err != nil {
-		return nil, stats, fmt.Errorf("unlocking remote %s vault: %w", kind, err)
+		return nil, stats, fmt.Errorf("%w: unlocking remote %s vault: %v", ErrUnlockIdentityRequired, kind, err)
 	}
 	defer harden.Zero(remotePlain)
 
@@ -870,18 +1000,25 @@ func MergeAgeBytes(localRaw, remoteRaw []byte, kind Kind, ageDir string, extraID
 	}
 	otherRecs := remoteVC.Recipients
 	otherTombs := remoteVC.Tombstones
+	otherRecTombs := remoteVC.RecipientTombstones
 	if kind == KindPassword {
 		otherRecs = remotePC.Recipients
 		otherTombs = remotePC.Tombstones
+		otherRecTombs = remotePC.RecipientTombstones
 	}
 
-	mergedRecs := append([]RecipientRecord(nil), v.recipientsSliceLocked()...)
-	for _, r := range otherRecs {
-		mergedRecs = upsertRecipient(mergedRecs, r)
-	}
+	prevL1Count := len(v.level1RecipientStringsLocked())
+	mergedRecs, mergedRecTombs := mergeRecipients(
+		v.recipientsSliceLocked(), otherRecs,
+		v.recipientTombstonesSliceLocked(), otherRecTombs,
+	)
 	v.setRecipientsSliceLocked(mergedRecs)
+	v.setRecipientTombstonesSliceLocked(mergedRecTombs)
 
 	stats = mergePayloads(kind, &v.contents, &v.passwords, remotePC.Entries, remoteVC.Credentials, otherTombs)
+	if len(extraIDs) > 0 && len(v.level1RecipientStringsLocked()) > prevL1Count {
+		_ = v.reencryptLevel1EntriesLocked(extraIDs)
+	}
 
 	recs := v.outerRecipientStringsLocked()
 	if len(recs) == 0 {
@@ -975,9 +1112,15 @@ func mergePayloads(
 	for _, c := range localVC.Credentials {
 		localHad[hex.EncodeToString(c.ID)] = true
 	}
+	credEffectiveAt := func(c StoredCredential) time.Time {
+		if !c.UpdatedAt.IsZero() && c.UpdatedAt.After(c.CreatedAt) {
+			return c.UpdatedAt
+		}
+		return c.CreatedAt
+	}
 	for _, oc := range otherCreds {
 		key := hex.EncodeToString(oc.ID)
-		if tombAt, dead := tombMap[key]; dead && !oc.CreatedAt.After(tombAt) {
+		if tombAt, dead := tombMap[key]; dead && !credEffectiveAt(oc).After(tombAt) {
 			continue
 		}
 		idx := -1
@@ -994,13 +1137,23 @@ func mergePayloads(
 		}
 		cur := &localVC.Credentials[idx]
 		changed := false
-		if oc.SignCount > cur.SignCount {
-			cur.SignCount = oc.SignCount
+		maxSign := cur.SignCount
+		if oc.SignCount > maxSign {
+			maxSign = oc.SignCount
 			changed = true
 		}
-		if cur.Group == "" && oc.Group != "" {
-			cur.Group = oc.Group
+		curAt := credEffectiveAt(*cur)
+		ocAt := credEffectiveAt(oc)
+		if ocAt.After(curAt) {
+			*cur = cloneCredential(oc)
+			cur.SignCount = maxSign
 			changed = true
+		} else {
+			cur.SignCount = maxSign
+			if cur.Group == "" && oc.Group != "" {
+				cur.Group = oc.Group
+				changed = true
+			}
 		}
 		if changed {
 			stats.Updated++
@@ -1012,7 +1165,7 @@ func mergePayloads(
 	for _, c := range localVC.Credentials {
 		key := hex.EncodeToString(c.ID)
 		if tombAt, dead := tombMap[key]; dead {
-			if c.CreatedAt.After(tombAt) {
+			if credEffectiveAt(c).After(tombAt) {
 				delete(tombMap, key)
 				kept = append(kept, c)
 			} else if localHad[key] {

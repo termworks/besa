@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
@@ -191,6 +193,16 @@ func (s *credentialService) readSecretFD(fd int, maxBytes int, label string) ([]
 }
 
 func readBoundedLine(r io.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		br := bufio.NewReader(r)
+		out, err := br.ReadBytes('\n')
+		out = bytes.TrimSuffix(out, []byte{'\n'})
+		out = bytes.TrimRight(out, "\r")
+		if err != nil && !errors.Is(err, io.EOF) {
+			return out, err
+		}
+		return out, nil
+	}
 	var out []byte
 	buf := make([]byte, 1)
 	for {
@@ -241,6 +253,13 @@ func (s *credentialService) readEntryPassphrase(entryPassFD int, confirm bool, l
 
 func (s *credentialService) readInputBytes(inputPath string, maxBytes int64) ([]byte, error) {
 	if inputPath == "-" {
+		if maxBytes <= 0 {
+			raw, err := io.ReadAll(s.stdin)
+			if err != nil {
+				return nil, fmt.Errorf("reading stdin: %w", err)
+			}
+			return raw, nil
+		}
 		lr := io.LimitReader(s.stdin, maxBytes+1)
 		raw, err := io.ReadAll(lr)
 		if err != nil {
@@ -380,7 +399,7 @@ func (s *credentialService) addRecord(kind vault.Kind, opts credentialCmdOpts) e
 func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 	var rec vault.PasswordRecord
 	if opts.inputPath != "" {
-		raw, err := s.readInputBytes(opts.inputPath, vault.MaxRecordFileBytes)
+		raw, err := s.readInputBytes(opts.inputPath, 0)
 		if err != nil {
 			return err
 		}
@@ -432,14 +451,14 @@ func (s *credentialService) addPasswordRecord(opts credentialCmdOpts) error {
 		var pw []byte
 		switch {
 		case opts.filePath != "":
-			pw, err = s.readInputBytes(opts.filePath, vault.MaxPasswordBytes)
+			pw, err = s.readInputBytes(opts.filePath, 0)
 		case opts.multiline:
-			pw, err = s.readInputBytes("-", vault.MaxPasswordBytes)
+			pw, err = s.readInputBytes("-", 0)
 			if err == nil {
 				pw = normalizeEditorSecret(pw)
 			}
 		case opts.passwordFD >= 0:
-			pw, err = s.readSecretFD(opts.passwordFD, vault.MaxPasswordBytes, "password")
+			pw, err = s.readSecretFD(opts.passwordFD, 0, "password")
 		default:
 			pw, err = s.prompter.readSecret(fmt.Sprintf("Password for %s: ", ui.SanitizeTerminalText(rec.Name)), true, 1)
 		}
@@ -574,10 +593,17 @@ func (s *credentialService) listRecords(kind vault.Kind, opts credentialCmdOpts)
 			return nil
 		}
 		if opts.table {
-			fmt.Fprintf(s.stdout, "%-28s  %-22s  %-5s  %-28s  %s\n", "NAME", "USERNAME", "LEVEL", "URL", "UPDATED")
+			nameW := 28
 			for _, e := range entries {
-				fmt.Fprintf(s.stdout, "%-28s  %-22s  %-5d  %-28s  %s\n",
-					ui.Truncate(ui.SanitizeTerminalText(e.Name), 28),
+				if n := utf8.RuneCountInString(ui.SanitizeTerminalText(e.Name)); n > nameW {
+					nameW = n
+				}
+			}
+			fmt.Fprintf(s.stdout, "%-*s  %-22s  %-5s  %-28s  %s\n", nameW, "NAME", "USERNAME", "LEVEL", "URL", "UPDATED")
+			for _, e := range entries {
+				fmt.Fprintf(s.stdout, "%-*s  %-22s  %-5d  %-28s  %s\n",
+					nameW,
+					ui.SanitizeTerminalText(e.Name),
 					ui.Truncate(ui.SanitizeTerminalText(e.Username), 22),
 					e.Level,
 					ui.Truncate(ui.SanitizeTerminalText(e.URL), 28),
@@ -631,15 +657,28 @@ func (s *credentialService) listRecords(kind vault.Kind, opts credentialCmdOpts)
 			return nil
 		}
 		if opts.table {
-			fmt.Fprintf(s.stdout, "%-28s  %-30s  %-16s  %-5s  %5s  %s\n", "SITE", "ACCOUNT", "CREDENTIAL", "LEVEL", "USES", "CREATED")
+			rpidW, acctW := 28, 30
+			for _, c := range creds {
+				if n := utf8.RuneCountInString(ui.SanitizeTerminalText(c.RPID)); n > rpidW {
+					rpidW = n
+				}
+				account := c.UserName
+				if account == "" {
+					account = c.UserDisplay
+				}
+				if n := utf8.RuneCountInString(ui.SanitizeTerminalText(account)); n > acctW {
+					acctW = n
+				}
+			}
+			fmt.Fprintf(s.stdout, "%-*s  %-*s  %-16s  %-5s  %5s  %s\n", rpidW, "SITE", acctW, "ACCOUNT", "CREDENTIAL", "LEVEL", "USES", "CREATED")
 			for _, c := range creds {
 				account := c.UserName
 				if account == "" {
 					account = c.UserDisplay
 				}
-				fmt.Fprintf(s.stdout, "%-28s  %-30s  %-16s  %-5d  %5d  %s\n",
-					ui.Truncate(ui.SanitizeTerminalText(c.RPID), 28),
-					ui.Truncate(ui.SanitizeTerminalText(account), 30),
+				fmt.Fprintf(s.stdout, "%-*s  %-*s  %-16s  %-5d  %5d  %s\n",
+					rpidW, ui.SanitizeTerminalText(c.RPID),
+					acctW, ui.SanitizeTerminalText(account),
 					vault.CredIDPrefix(c.ID),
 					c.Level,
 					c.SignCount,
@@ -1064,7 +1103,7 @@ func (s *credentialService) backupVault(kind vault.Kind, opts credentialCmdOpts)
 }
 
 func (s *credentialService) restoreVault(kind vault.Kind, opts credentialCmdOpts) error {
-	raw, err := vault.ReadRegularFileLimited(opts.inputPath, vault.MaxBackupBytes, true)
+	raw, err := vault.ReadRegularFileLimited(opts.inputPath, 0, true)
 	if err != nil {
 		return err
 	}
