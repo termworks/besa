@@ -18,7 +18,6 @@ const (
 	MaxRecordFileBytes = 1 << 20
 	MaxNameBytes       = 256
 	MaxFieldBytes      = 2048
-	MaxPasswordBytes   = 65536
 )
 
 type passwordExportEnvelope struct {
@@ -122,9 +121,6 @@ func ValidatePasswordRecord(r PasswordRecord, requireTimestamps bool) error {
 		if len(r.Password) == 0 {
 			return errors.New("password must not be empty")
 		}
-		if len(r.Password) > MaxPasswordBytes {
-			return fmt.Errorf("password exceeds maximum length of %d bytes", MaxPasswordBytes)
-		}
 	}
 	if requireTimestamps {
 		if r.CreatedAt.IsZero() {
@@ -165,9 +161,6 @@ func MarshalPasswordExport(r PasswordRecord) ([]byte, error) {
 func UnmarshalPasswordExport(raw []byte) (PasswordRecord, error) {
 	if len(raw) == 0 {
 		return PasswordRecord{}, errors.New("password import input is empty")
-	}
-	if len(raw) > MaxRecordFileBytes {
-		return PasswordRecord{}, fmt.Errorf("password import exceeds maximum size of %d bytes", MaxRecordFileBytes)
 	}
 	var env passwordExportEnvelope
 	if err := DecodeStrictJSON(raw, &env); err != nil {

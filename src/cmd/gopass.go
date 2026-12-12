@@ -115,7 +115,7 @@ func openSecretInEditor(initial []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("editor %q failed: %w", parts[0], err)
 	}
 
-	edited, err := vault.ReadRegularFileLimited(tmpPath, vault.MaxPasswordBytes, true)
+	edited, err := vault.ReadRegularFileLimited(tmpPath, 0, true)
 	if err != nil {
 		return nil, false, fmt.Errorf("reading edited secret: %w", err)
 	}

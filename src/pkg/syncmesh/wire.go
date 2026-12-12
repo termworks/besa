@@ -10,7 +10,7 @@ import (
 const (
 	ProtoVersion  = "tw-sync/2"
 	SchemaVersion = 2
-	MaxFrameBytes = 32 * 1024 * 1024
+	MaxFrameBytes = 1 << 30
 )
 
 // WriteFrame writes a 4-byte big-endian length-prefixed JSON frame.

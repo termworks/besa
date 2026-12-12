@@ -323,9 +323,6 @@ func ParseBackupBytes(raw []byte, expectedKind Kind) (*DecodedBackup, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("backup input is empty")
 	}
-	if len(raw) > MaxBackupBytes {
-		return nil, fmt.Errorf("backup exceeds maximum size of %d bytes", MaxBackupBytes)
-	}
 	var bundle backupBundle
 	if err := DecodeStrictJSON(raw, &bundle); err != nil {
 		return nil, fmt.Errorf("invalid backup bundle: %w", err)

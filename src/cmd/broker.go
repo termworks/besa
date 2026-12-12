@@ -28,7 +28,7 @@ import (
 const (
 	defaultBrokerSocket   = "/run/besa/besa.sock"
 	brokerProtocolVersion = 1
-	maxBrokerMsgBytes     = 40 << 20
+	maxBrokerMsgBytes     = 1 << 30
 	brokerIOTimeout       = 90 * time.Second
 )
 
@@ -50,6 +50,7 @@ type brokerRequest struct {
 	Full          bool     `json:"full,omitempty"`
 	Only          bool     `json:"only,omitempty"`
 	Multiline     bool     `json:"multiline,omitempty"`
+	RawFile       bool     `json:"raw_file,omitempty"`
 	NoSymbols     bool     `json:"no_symbols,omitempty"`
 	GenLength     int      `json:"gen_length,omitempty"`
 	Replace       bool     `json:"replace,omitempty"`
@@ -436,7 +437,10 @@ func (s *brokerServer) dispatch(req *brokerRequest, pid, uid uint32) brokerRespo
 	if len(req.EntryPass) > 0 {
 		opts.entryPassFD = 13
 	}
-	if len(req.InputBytes) > 0 && req.Action == "add" && !req.Multiline {
+	if req.RawFile && req.Action == "add" {
+		opts.filePath = "-"
+	}
+	if len(req.InputBytes) > 0 && req.Action == "add" && !req.Multiline && !req.RawFile {
 		opts.inputPath = "-"
 	}
 
@@ -633,7 +637,8 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		Table:      opts.table,
 		Full:       opts.full,
 		Only:       opts.only,
-		Multiline:  opts.multiline || opts.filePath != "",
+		Multiline:  opts.multiline,
+		RawFile:    opts.filePath != "",
 		NoSymbols:  opts.noSymbols,
 		GenLength:  opts.genLength,
 		Replace:    opts.replace,
@@ -663,9 +668,9 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 	}
 
 	if opts.inputPath != "" {
-		maxBytes := int64(vault.MaxRecordFileBytes)
-		if action == "restore" {
-			maxBytes = vault.MaxBackupBytes
+		var maxBytes int64
+		if kind == vault.KindPasskey && action != "restore" {
+			maxBytes = vault.MaxRecordFileBytes
 		}
 		raw, err := svc.readInputBytes(opts.inputPath, maxBytes)
 		if err != nil {
@@ -673,13 +678,13 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 		}
 		req.InputBytes = raw
 	} else if opts.filePath != "" {
-		raw, err := svc.readInputBytes(opts.filePath, vault.MaxPasswordBytes)
+		raw, err := svc.readInputBytes(opts.filePath, 0)
 		if err != nil {
 			return err
 		}
 		req.InputBytes = raw
 	} else if opts.multiline {
-		raw, err := svc.readInputBytes("-", vault.MaxPasswordBytes)
+		raw, err := svc.readInputBytes("-", 0)
 		if err != nil {
 			return err
 		}
@@ -841,7 +846,7 @@ func runBrokerCredentialCommand(svc *credentialService, socketPath string, kind 
 			err error
 		)
 		if opts.passwordFD >= 0 {
-			pw, err = svc.readSecretFD(opts.passwordFD, vault.MaxPasswordBytes, "password")
+			pw, err = svc.readSecretFD(opts.passwordFD, 0, "password")
 		} else {
 			pw, err = svc.prompter.readSecret(fmt.Sprintf("Password for %s: ", ui.SanitizeTerminalText(opts.selector)), true, 1)
 		}

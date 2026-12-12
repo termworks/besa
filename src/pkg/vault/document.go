@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -149,24 +150,32 @@ func ParseDocumentFields(body []byte) map[string]string {
 	if idx < 0 || idx+1 >= len(body) {
 		return nil
 	}
-	rest := string(body[idx+1:])
+	rest := body[idx+1:]
 	fields := map[string]string{}
-	for _, rawLine := range strings.Split(rest, "\n") {
-		line := strings.TrimSuffix(rawLine, "\r")
-		colon := strings.IndexByte(line, ':')
+	for len(rest) > 0 {
+		var rawLine []byte
+		if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+			rawLine = rest[:nl]
+			rest = rest[nl+1:]
+		} else {
+			rawLine = rest
+			rest = nil
+		}
+		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
+		colon := bytes.IndexByte(rawLine, ':')
 		if colon <= 0 {
 			continue
 		}
-		if colon+1 < len(line) && line[colon+1] != ' ' && line[colon+1] != '\t' {
+		if colon+1 < len(rawLine) && rawLine[colon+1] != ' ' && rawLine[colon+1] != '\t' {
 			continue
 		}
-		key := strings.TrimSpace(line[:colon])
+		key := strings.TrimSpace(string(rawLine[:colon]))
 		if !isDocumentHeaderKey(key) {
 			continue
 		}
 		lk := strings.ToLower(key)
 		if _, exists := fields[lk]; !exists {
-			fields[lk] = strings.TrimSpace(line[colon+1:])
+			fields[lk] = strings.TrimSpace(string(rawLine[colon+1:]))
 		}
 	}
 	if len(fields) == 0 {
@@ -187,22 +196,25 @@ func ExtractDocumentField(body []byte, key string) (string, bool) {
 
 // SyncMetadataFromBody copies username and url fields from lines 2+ into PasswordRecord metadata.
 func SyncMetadataFromBody(rec *PasswordRecord) {
-	if rec == nil || len(rec.Password) == 0 {
+	if rec == nil || len(rec.Password) == 0 || !utf8.Valid(rec.Password) {
 		return
 	}
 	fields := ParseDocumentFields(rec.Password)
 	if len(fields) == 0 {
 		return
 	}
-	if u, ok := fields["username"]; ok && u != "" {
-		rec.Username = u
-	} else if u, ok := fields["user"]; ok && u != "" {
-		rec.Username = u
-	} else if u, ok := fields["login"]; ok && u != "" {
-		rec.Username = u
+	for _, key := range []string{"username", "user", "login"} {
+		if u, ok := fields[key]; ok && u != "" {
+			if ValidateTextField("username", u, MaxFieldBytes, true) == nil {
+				rec.Username = u
+			}
+			break
+		}
 	}
 	if u, ok := fields["url"]; ok && u != "" {
-		rec.URL = u
+		if ValidateTextField("url", u, MaxFieldBytes, true) == nil {
+			rec.URL = u
+		}
 	}
 }
 
