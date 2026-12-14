@@ -118,6 +118,9 @@ func runSyncCommand(args []string, svc *credentialService) error {
 	}
 	defer appCfg.Close()
 
+	if handled, kerr := svc.maybeRunKnotPipe(opts, appCfg); handled {
+		return kerr
+	}
 	if opts.stdio {
 		return svc.syncMeshStdio(opts, appCfg)
 	}
